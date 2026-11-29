@@ -3262,10 +3262,10 @@ async fn reregistration_response(
         ReregisterRefusal::ConflictingLive402 => (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({
-                "error": "Resource already registered; its live 402 makes different offers in its header and its body",
+                "error": "Resource already registered; its live 402 quotes the same offer at different amounts in its header and its body",
                 "errorCode": code,
                 "url": key,
-                "hint": "A re-registration is verified against one set of terms. Serve the same offers in the PAYMENT-REQUIRED header and in the body (or in one of them), then re-register."
+                "hint": "A re-registration is verified against one price. Quote each offer at one amount in the PAYMENT-REQUIRED header and in the body (a body may repeat only some of the header's offers, in another x402 version), then re-register."
             })),
         )
             .into_response(),

@@ -955,7 +955,7 @@ branch on the status and on `error`; a re-registration's carry `errorCode` too:
 | `409` `reregistration_recipient_change` | a `payTo` the listing does not already declare: a re-registration never changes who is paid (`reregistration_live_recipient_undeclared`: the 402 pays a recipient that you, or the listing, do not declare, on a network you, or it, declare) |
 | `409` `reregistration_listing_held` | the health prober holds the listing; only two clean probes in a row lift a hold |
 | `409` `reregistration_feed_copy` | the listing is a copy from a feed (`source` `aggregated` or `crawled`): its terms follow that source, so change them there |
-| `422` `reregistration_no_live_402` | already listed, and the URL did not answer with a readable 402 offering a payment (`reregistration_live_402_conflict`: its `PAYMENT-REQUIRED` header and its body make different offers) |
+| `422` `reregistration_no_live_402` | already listed, and the URL did not answer with a readable 402 offering a payment (`reregistration_live_402_conflict`: its `PAYMENT-REQUIRED` header and its body quote the same offer at different amounts) |
 | `429` | registration has its own, much slower bucket (see `/auth.md`); `reregistration_too_soon` is one re-registration per URL per `registration.reregisterCooldownSeconds` of `GET /discovery/config` |
 
 A re-registration changes the payment terms only. It reads the URL's 402 once,

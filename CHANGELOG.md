@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.60.1] - 2026-11-29
+
+### Bazaar
+
+- A 402 whose `PAYMENT-REQUIRED` header and body differ only in protocol
+  version, in how many offers they repeat or in their order is one price: the
+  prober takes it (`priceAdoptedAt`), and `POST /discovery/register` over a
+  listed URL verifies against it. The common shape is an x402 v2 header with
+  every offer and an x402 v1 body repeating one of them for v1 clients. Until
+  now any difference between the two transports blocked both, and the
+  listings stayed `conflict` with their old price. A header and a body that
+  quote the same offer (scheme, network, asset, payTo) at different amounts
+  are still two prices: nothing is adopted and the re-registration answers
+  `422 reregistration_live_402_conflict`. The losing transport is still kept
+  in `observedTerms.conflict` as evidence.
+- Those listings were probed on every tick and never resolved, which left
+  their host's other listings without a probe slot. Once they adopt, the
+  sweep reaches the rest again.
+
 ## [2.60.0] - 2026-11-26
 
 Three things in one release: `upto`, Stellar and Sui as the x402 Foundation

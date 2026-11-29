@@ -3208,8 +3208,9 @@ a network or an asset is never taken from the 402. Repricing needs no request he
 **Re-registering a URL already listed** updates its payment terms -- and only them -- when the
 facilitator verifies them against the URL's live 402. This request then reads the URL once, with
 the request the listing declares, through the prober's own connector, and applies the submitted
-`accepts` only if that 402 is the URL's own answer, offers a payment, makes the same offers in
-its header and its body, makes every submitted offer at the submitted amount, and makes no offer
+`accepts` only if that 402 is the URL's own answer, offers a payment, quotes no offer at two
+amounts in its header and its body (a body repeating some of the header's offers at the same
+amounts, in another x402 version, is one price), makes every submitted offer at the submitted amount, and makes no offer
 the listing declares that the submission leaves out. That covers a new amount, an option the 402
 no longer makes (leave it out) and an offer moved to another network for the same `payTo`; a
 network the listing declares can be left out only once the 402 pays no recipient there. Each
@@ -3239,8 +3240,8 @@ and spends none). Answers:
   at that source;
 - `422` `reregistration_no_live_402` -- the URL did not answer with a readable 402 offering a
   payment (`httpStatus` is what it answered);
-- `422` `reregistration_live_402_conflict` -- the 402's `PAYMENT-REQUIRED` header and its body make
-  different offers;
+- `422` `reregistration_live_402_conflict` -- the 402's `PAYMENT-REQUIRED` header and its body quote
+  the same offer at different amounts;
 - `429` `reregistration_too_soon` with `Retry-After`.
 
 A first registration reads nothing. There is no public route to remove a listing; the operator
@@ -3265,7 +3266,7 @@ does that.
         ),
         (status = 400, description = "Validation failure (bad scheme, URL userinfo, private/metadata IP host, empty accepts)", body = Object),
         (status = 409, description = "Already registered, and this re-registration does not match the URL's live 402, leaves out an offer it still makes, would change who is paid, or is of a listing the prober holds or copied from a feed (errorCode)", body = Object),
-        (status = 422, description = "Already registered, and the URL did not answer with a readable 402 (reregistration_no_live_402), or its header and body make different offers (reregistration_live_402_conflict)", body = Object),
+        (status = 422, description = "Already registered, and the URL did not answer with a readable 402 (reregistration_no_live_402), or its header and body quote the same offer at different amounts (reregistration_live_402_conflict)", body = Object),
         (status = 429, description = "Rate limited (roughly 5 requests per minute per IP), or the URL was re-registered inside its cooldown (reregistration_too_soon)", body = Object)
     )
 )]

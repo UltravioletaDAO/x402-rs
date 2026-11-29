@@ -373,6 +373,26 @@ fn same_offer(a: &CatalogPaymentOption, b: &CatalogPaymentOption) -> bool {
             .eq_ignore_ascii_case(&b.pay_to.to_string())
 }
 
+/// Whether the two transports of one 402 -- its `PAYMENT-REQUIRED` header and
+/// its body -- quote one price: no offer ([`same_offer`]) appears in both at
+/// different amounts.
+///
+/// A header and a body that differ in protocol version, in how many of the
+/// offers they repeat, in their order or in an offer's `extra` tell the same
+/// price twice. The common shape is an x402 v2 header with every offer and an
+/// x402 v1 body repeating one of them for v1 clients, at the same amount
+/// (2026-11-28: 37 listings of one seller kept their old price for that alone,
+/// and their probes starved the host's other listings). A body that quotes the
+/// same offer at another amount is a second price, and nothing is taken from
+/// either: what the adoption of a live price and a re-registration ask.
+pub fn transports_agree_on_price(a: &[CatalogPaymentOption], b: &[CatalogPaymentOption]) -> bool {
+    a.iter().all(|x| {
+        b.iter()
+            .filter(|y| same_offer(x, y))
+            .all(|y| y.amount == x.amount)
+    })
+}
+
 /// Whether a live observation contradicts what the catalog publishes.
 ///
 /// Two ways to disagree, and both are real:
@@ -873,6 +893,39 @@ mod tests {
             ..Default::default()
         })
         .expect("fixture option must normalize")
+    }
+
+    #[test]
+    fn transports_agree_on_price_when_no_offer_has_two_amounts() {
+        let payee = "0xe4dc963c56979E0260fc146b87eE24F18220e545";
+        let header = vec![on_network("base"), on_network("celo")];
+        // A v1 body repeating one header offer at the same amount: one price.
+        assert!(transports_agree_on_price(&header, &[on_network("base")]));
+        assert!(transports_agree_on_price(&[on_network("base")], &header));
+        // The same lists, and the same lists in another order.
+        assert!(transports_agree_on_price(&header, &header));
+        let reversed: Vec<_> = header.iter().rev().cloned().collect();
+        assert!(transports_agree_on_price(&header, &reversed));
+        // The same offer at another amount: two prices, either way round.
+        let mut repriced = on_network("base");
+        repriced.amount = option("exact", "20000", payee).amount;
+        assert!(!transports_agree_on_price(&header, &[repriced.clone()]));
+        assert!(!transports_agree_on_price(&[repriced.clone()], &header));
+        // A second, differing copy of an offer beside an agreeing one still
+        // contradicts it.
+        assert!(!transports_agree_on_price(
+            &header,
+            &[on_network("base"), repriced]
+        ));
+        // Another recipient is another offer, not another price.
+        assert!(transports_agree_on_price(
+            &header,
+            &[option(
+                "exact",
+                "20000",
+                "0x000000000000000000000000000000000000dEaD"
+            )]
+        ));
     }
 
     fn on_network(network: &str) -> CatalogPaymentOption {

@@ -91,8 +91,9 @@ spelling (lowercase host, no trailing dot, no default port).
 **Re-registration.** Posting a URL the catalog already holds (listed or waiting for its first
 verification) re-registers its payment terms: the facilitator probes that URL once -- through the
 prober's connector, with the request the listing declares: one request, or two when the first is
-refused as the wrong method or body -- and applies the submitted `accepts` only when that 402 is the URL's own answer, offers a payment, makes the same
-offers in its header and its body, makes every submitted offer (`scheme`, `network`, `asset`,
+refused as the wrong method or body -- and applies the submitted `accepts` only when that 402 is the URL's own answer, offers a payment, quotes no
+offer at two amounts in its header and its body (a body repeating some of the header's offers, in another
+x402 version, at the same amounts, is one price), makes every submitted offer (`scheme`, `network`, `asset`,
 `payTo`) at the submitted amount, and makes no offer the listing declares that the submission
 leaves out: a new amount, an option the 402 no longer makes (left out), an offer moved to another
 network for the same `payTo`. A network the listing declares can be left out only once the 402
@@ -117,7 +118,9 @@ operator does that.
 again about every `healthProber.priceSweepSeconds` (a listing that is failing or held is read on
 its own, slower schedule); when it quotes another amount for an offer the listing declares
 (same scheme, network, asset and recipient), a self-registered listing takes that amount, dated by
-`priceAdoptedAt`. Recipients, networks and assets are never taken from a 402. `DISCOVERY_ADOPT_LIVE_PRICE=false`
+`priceAdoptedAt` -- unless the header and the body of that 402 quote one of its offers at two
+different amounts. A body that repeats some of the header's offers at the same amounts, in x402 v1
+beside a v2 header for instance, is one price and does not stop it. Recipients, networks and assets are never taken from a 402. `DISCOVERY_ADOPT_LIVE_PRICE=false`
 turns it off; all of these are published by `GET /discovery/config`.
 
 **Ownership.** A first registration takes the URL and its description from anyone and makes no

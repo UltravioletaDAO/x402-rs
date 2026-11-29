@@ -2356,6 +2356,17 @@ impl LiveTerms {
     pub fn offers_payment(&self) -> bool {
         self.readable && !self.accepts.is_empty()
     }
+
+    /// Whether the challenge quotes one price: one transport only, or a losing
+    /// transport that quotes no offer of the winning one at another amount
+    /// ([`crate::discovery_terms::transports_agree_on_price`]). The loser is
+    /// still kept in `conflict` as evidence whenever it differs at all; this
+    /// is what the adoption of a live price and a re-registration ask of it.
+    pub fn quotes_one_price(&self) -> bool {
+        self.conflict.as_ref().is_none_or(|other| {
+            crate::discovery_terms::transports_agree_on_price(&other.accepts, &self.accepts)
+        })
+    }
 }
 
 /// One list of options (`accepts` or `paymentRequirements` of one
@@ -3519,11 +3530,14 @@ async fn probe_and_record<T: ProbeTransport + ?Sized>(
     // declares moves the listing to that amount -- before the origin proof,
     // which judges the listing as it now stands, and before the observation,
     // which dates itself against it. Never from a challenge whose two
-    // transports disagree: there is no one price to take from it.
+    // transports quote the same offer at different amounts: there is no one
+    // price to take from it. Two transports that tell the same price under two
+    // protocol versions, or one repeating some of the other's offers, are one
+    // price ([`LiveTerms::quotes_one_price`]).
     if verified_by == Some(VerifiedBy::X402Challenge) {
         if let Some(live) = live
             .as_ref()
-            .filter(|l| l.conflict.is_none() && names_listing(&l.resource_urls, &u))
+            .filter(|l| l.quotes_one_price() && names_listing(&l.resource_urls, &u))
         {
             registry.adopt_live_price(u.as_str(), &live.accepts).await;
         }
@@ -3939,8 +3953,8 @@ pub enum ReregisterRefusal {
     /// The URL did not answer its request with a readable 402 of its own that
     /// offers a payment.
     NoLiveChallenge { http_status: Option<u16> },
-    /// The live 402's header and body make different offers: there is no one
-    /// set of terms to verify against, as for
+    /// The live 402's header and body quote the same offer at different
+    /// amounts: there is no one price to verify against, as for
     /// [`crate::discovery::DiscoveryRegistry::adopt_live_price`].
     ConflictingLive402,
     /// The live 402 pays a recipient, on a network the listing or the
@@ -3997,7 +4011,7 @@ pub enum Reregistered {
 /// submission's copy of it. An offer the listing declares and the 402 still
 /// makes cannot be left out, nor can a network the 402 still pays a recipient
 /// on ([`ReregisterRefusal::OmitsLiveOffer`]). A 402 whose header and body
-/// make different offers verifies nothing
+/// quote the same offer at different amounts verifies nothing
 /// ([`ReregisterRefusal::ConflictingLive402`]).
 ///
 /// Who is paid never changes. Every submitted recipient must be one the
@@ -4106,18 +4120,14 @@ async fn reregister_through<T: ProbeTransport + ?Sized>(
     let Some(live) = live else {
         return Err(ReregisterRefusal::NoLiveChallenge { http_status: http });
     };
-    // A header and a body that make different offers are two answers, and a
-    // client reads one of them: nothing here could say which terms are the
-    // 402's. The same offers -- in any order, under two protocol versions --
-    // are one answer.
-    let same_offers = |a: &[CatalogPaymentOption], b: &[CatalogPaymentOption]| {
-        a.len() == b.len() && a.iter().all(|o| b.contains(o)) && b.iter().all(|o| a.contains(o))
-    };
-    if live
-        .conflict
-        .as_ref()
-        .is_some_and(|other| !same_offers(&other.accepts, &live.accepts))
-    {
+    // A header and a body that quote the same offer at different amounts are
+    // two prices, and a client reads one of them: nothing here could say which
+    // is the 402's. The rule the prober adopts a live price by
+    // ([`LiveTerms::quotes_one_price`]): the same offers in any order, under
+    // two protocol versions, or a body repeating some of the header's at the
+    // same amounts, are one price, and the terms verified are the winning
+    // transport's.
+    if !live.quotes_one_price() {
         return Err(ReregisterRefusal::ConflictingLive402);
     }
 
@@ -9784,6 +9794,78 @@ mod declared_method_tests {
         assert_eq!(amounts(&held), ["2000"]);
     }
 
+    /// An x402 v1 body repeating the base offer, as a seller serves it next to
+    /// an x402 v2 `PAYMENT-REQUIRED` header for v1 clients.
+    fn v1_body(amount: &str) -> Value {
+        json!({
+            "x402Version": 1,
+            "accepts": [{
+                "scheme": "exact",
+                "network": "base",
+                "asset": PRICE_USDC,
+                "maxAmountRequired": amount,
+                "payTo": PRICE_PAYEE,
+                "maxTimeoutSeconds": 60
+            }]
+        })
+    }
+
+    /// The header makes both offers at `header_amount`; the body repeats the
+    /// base one, in x402 v1, at `body_amount`.
+    fn v2_header_and_v1_body(header_amount: &str, body_amount: &str) -> Says {
+        Says {
+            header: Some(header_of(&quote(&[
+                quoted(header_amount, PRICE_PAYEE),
+                quoted_on(CELO, header_amount, PRICE_PAYEE),
+            ]))),
+            body: v1_body(body_amount).to_string(),
+            redirect: None,
+            only: None,
+        }
+    }
+
+    fn listed_on_base_and_celo_at(amount: &str) -> crate::types_v2::DiscoveryResource {
+        let mut listing = registered(None);
+        listing.accepts = vec![
+            priced_on("base", amount, PRICE_PAYEE),
+            priced_on("celo", amount, PRICE_PAYEE),
+        ];
+        listing
+    }
+
+    /// The 2026-11-28 shape: an x402 v2 header making every offer and an x402
+    /// v1 body repeating one of them at the same amount. One price, told twice:
+    /// the listing moves to it and reads fresh, and the body is still kept as
+    /// evidence of what it said.
+    #[tokio::test]
+    async fn a_v1_body_that_repeats_one_header_offer_at_the_same_price_moves_the_listing() {
+        let says = v2_header_and_v1_body("3000", "3000");
+        let (registry, held) = probed_times(listed_on_base_and_celo_at("2000"), &says, 1).await;
+        assert_eq!(
+            amounts(&held),
+            ["3000", "3000"],
+            "the listing kept the old price"
+        );
+        assert!(held.price_adopted_at.is_some());
+
+        let listed = registry.list(10, 0, None).await.items.remove(0);
+        assert_eq!(listed.price_freshness.as_deref(), Some("fresh"));
+        let observed = registry.terms().get(held.url.as_str()).await.unwrap();
+        let body = observed.conflict.expect("the body differs, and is kept");
+        assert_eq!(body.x402_version, Some(1));
+        assert_eq!(body.accepts.len(), 1);
+    }
+
+    /// The same shape with the body quoting the base offer at another amount:
+    /// two prices, and neither is taken.
+    #[tokio::test]
+    async fn a_v1_body_that_quotes_a_header_offer_at_another_price_moves_nothing() {
+        let says = v2_header_and_v1_body("3000", "4000");
+        let (_registry, held) = probed_times(listed_on_base_and_celo_at("2000"), &says, 1).await;
+        assert_eq!(amounts(&held), ["2000", "2000"]);
+        assert!(held.price_adopted_at.is_none());
+    }
+
     /// An aggregated copy is its feed's: the next import would put the feed's
     /// amount back, so the prober leaves it to the feed.
     #[tokio::test]
@@ -10539,9 +10621,9 @@ mod declared_method_tests {
         assert_eq!(amounts(&registry.get(&key).await.unwrap()), ["2000"]);
     }
 
-    /// A 402 whose header and body make different offers verifies nothing: a
-    /// client reads one of the two. The same offers under two protocol
-    /// versions are one answer, and go through.
+    /// A 402 whose header and body quote the same offer at different amounts
+    /// verifies nothing: a client reads one of the two. The same offers under
+    /// two protocol versions are one answer, and go through.
     #[tokio::test]
     async fn a_reregistration_against_a_402_whose_header_and_body_disagree_is_refused() {
         let (registry, key, submitted) = reregistration("3000", PRICE_PAYEE).await;
@@ -10597,6 +10679,49 @@ mod declared_method_tests {
         assert_eq!(
             reregister_through(&reordered, &registry, &key, submitted, 1_000, true).await,
             Ok(Reregistered::Updated)
+        );
+    }
+
+    /// The re-registration reads a 402 by the rule the prober adopts its price
+    /// by: an x402 v1 body repeating one header offer at the same amount is one
+    /// price and goes through; at another amount it is two, and is refused.
+    #[tokio::test]
+    async fn a_reregistration_against_a_v1_body_repeating_one_header_offer_is_applied() {
+        let (registry, key, _) = holding(listed_on_base_and_celo_at("2000").accepts).await;
+        let submitted = listed_on_base_and_celo_at("3000");
+        assert_eq!(
+            reregister_through(
+                &v2_header_and_v1_body("3000", "3000"),
+                &registry,
+                &key,
+                submitted.clone(),
+                1_000,
+                true
+            )
+            .await,
+            Ok(Reregistered::Updated)
+        );
+        assert_eq!(
+            amounts(&registry.get(&key).await.unwrap()),
+            ["3000", "3000"]
+        );
+
+        let (registry, key, _) = holding(listed_on_base_and_celo_at("2000").accepts).await;
+        assert_eq!(
+            reregister_through(
+                &v2_header_and_v1_body("3000", "4000"),
+                &registry,
+                &key,
+                submitted,
+                1_000,
+                true
+            )
+            .await,
+            Err(ReregisterRefusal::ConflictingLive402)
+        );
+        assert_eq!(
+            amounts(&registry.get(&key).await.unwrap()),
+            ["2000", "2000"]
         );
     }
 

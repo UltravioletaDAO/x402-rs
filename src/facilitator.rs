@@ -3,6 +3,7 @@
 //! Implementors of this trait are responsible for validating incoming payment payloads
 //! against specified requirements [`Facilitator::verify`] and executing on-chain transfers [`Facilitator::settle`].
 
+use crate::network::Network;
 use crate::types::{
     MixedAddress, SettleRequest, SettleResponse, SupportedPaymentKindsResponse, VerifyRequest,
     VerifyResponse,
@@ -107,6 +108,18 @@ pub trait Facilitator {
     fn upto_settling_address(&self) -> Option<alloy::primitives::Address> {
         None
     }
+
+    /// The addresses this facilitator signs and sends its settlements from,
+    /// per network, as each chain spells them: what `/supported` publishes as
+    /// `signers`. Every one is the address of a key the provider was built
+    /// with, never an address configured on its own, so a rotated key is
+    /// announced the moment it signs and a retired one the moment it stops. A
+    /// provider that rotates through several keys lists all of them: a settle
+    /// lands on any. A provider that holds no key (XRPL in relay mode) lists
+    /// nothing.
+    fn settle_signers(&self) -> Vec<(Network, Vec<String>)> {
+        Vec::new()
+    }
 }
 
 impl<T: Facilitator> Facilitator for Arc<T> {
@@ -147,5 +160,9 @@ impl<T: Facilitator> Facilitator for Arc<T> {
 
     fn upto_settling_address(&self) -> Option<alloy::primitives::Address> {
         self.as_ref().upto_settling_address()
+    }
+
+    fn settle_signers(&self) -> Vec<(Network, Vec<String>)> {
+        self.as_ref().settle_signers()
     }
 }

@@ -511,6 +511,13 @@ where
         Ok(SupportedPaymentKindsResponse { kinds })
     }
 
+    fn settle_signers(&self) -> Vec<(Network, Vec<String>)> {
+        self.provider_map
+            .values()
+            .flat_map(|provider| provider.settle_signers())
+            .collect()
+    }
+
     async fn screen_recipient(
         &self,
         address: &crate::types::MixedAddress,
@@ -1780,7 +1787,7 @@ mod escrow_supported_tests {
         autoverify::set_for_test(Network::Arc, arc_operator, Some(Verdict::Verified));
 
         let supported = facilitator.supported().await.unwrap();
-        let body = crate::handlers::supported_body(supported);
+        let body = crate::handlers::supported_body(supported, &facilitator.settle_signers());
         let kinds = body["kinds"].as_array().expect("kinds");
         let em = "0x59e44faac5c56e5e31602a45262f1eb5df193b3e";
         let declared: HashMap<&str, &str> = [
@@ -2028,6 +2035,316 @@ mod spec_announcement_tests {
             map.insert(network, NetworkProvider::Evm(provider));
         }
         Providers(map)
+    }
+
+    /// One offline provider for every EVM network, on production's split of
+    /// keys: `mainnet` signs every mainnet, `testnet` every testnet.
+    async fn every_evm_network(
+        mainnet: &PrivateKeySigner,
+        testnet: &PrivateKeySigner,
+    ) -> Providers {
+        let mut map = HashMap::new();
+        for &network in Network::variants() {
+            if !matches!(
+                crate::network::NetworkFamily::from(network),
+                crate::network::NetworkFamily::Evm
+            ) {
+                continue;
+            }
+            let signer = if network.is_testnet() {
+                testnet
+            } else {
+                mainnet
+            };
+            let provider = EvmProvider::try_new(
+                EthereumWallet::from(signer.clone()),
+                "http://127.0.0.1:1/",
+                true,
+                network,
+            )
+            .await
+            .expect("an offline provider");
+            map.insert(network, NetworkProvider::Evm(provider));
+        }
+        Providers(map)
+    }
+
+    /// `/supported.signers` names, under each EVM network's CAIP-2 id, the
+    /// address of the key its provider was built with -- the mainnet key on
+    /// every mainnet, the testnet key on every testnet, EIP-55 checksummed --
+    /// and no EVM network `/supported` announces is left without one. The
+    /// keys are random: an address can only be right by coming from its key.
+    #[tokio::test]
+    async fn supported_publishes_each_evm_networks_signer_from_its_key() {
+        let mainnet = PrivateKeySigner::random();
+        let testnet = PrivateKeySigner::random();
+        let facilitator = facilitator(every_evm_network(&mainnet, &testnet).await);
+        let supported = facilitator.supported().await.unwrap();
+        let body = crate::handlers::supported_body(supported, &facilitator.settle_signers());
+        let signers = body["signers"].as_object().expect("signers");
+
+        let mut evm_announced = 0;
+        for kind in body["kinds"].as_array().expect("kinds") {
+            let Some(network) = resolve_network(kind["network"].as_str().unwrap()) else {
+                continue;
+            };
+            if !matches!(
+                crate::network::NetworkFamily::from(network),
+                crate::network::NetworkFamily::Evm
+            ) {
+                continue;
+            }
+            evm_announced += 1;
+            let expected = if network.is_testnet() {
+                testnet.address()
+            } else {
+                mainnet.address()
+            };
+            assert_eq!(
+                signers.get(&network.to_caip2()),
+                Some(&json!([expected.to_checksum(None)])),
+                "{network} is announced without its signer: {signers:?}"
+            );
+        }
+        assert!(evm_announced > 0, "no EVM kind announced");
+        // Robinhood Chain, by name: the signer an external report attributes
+        // its settles to.
+        assert_eq!(
+            signers["eip155:4663"],
+            json!([mainnet.address().to_checksum(None)])
+        );
+        assert_eq!(
+            signers["eip155:46630"],
+            json!([testnet.address().to_checksum(None)])
+        );
+        // Per network, never a pattern: the two keys cannot share one.
+        assert!(!signers.contains_key("eip155:*"));
+    }
+
+    /// A provider that rotates through two keys publishes both, in its order;
+    /// a network no kind is announced on publishes none.
+    #[tokio::test]
+    async fn supported_publishes_every_key_a_network_rotates_through() {
+        let first = PrivateKeySigner::random();
+        let second = PrivateKeySigner::random();
+        let mut wallet = EthereumWallet::from(first.clone());
+        wallet.register_signer(second.clone());
+        let provider = EvmProvider::try_new(wallet, "http://127.0.0.1:1/", true, Network::Base)
+            .await
+            .expect("an offline provider");
+        let facilitator = facilitator(Providers::one(Network::Base, provider));
+        let supported = facilitator.supported().await.unwrap();
+        let mut signers = facilitator.settle_signers();
+        signers.push((Network::Polygon, vec![first.address().to_checksum(None)]));
+        let body = crate::handlers::supported_body(supported, &signers);
+        let listed = body["signers"]["eip155:8453"]
+            .as_array()
+            .expect("base signers");
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert!(listed.contains(&json!(first.address().to_checksum(None))));
+        assert!(listed.contains(&json!(second.address().to_checksum(None))));
+        assert!(
+            body["signers"].get("eip155:137").is_none(),
+            "a signer for a network nothing is announced on"
+        );
+    }
+
+    /// The networks `/supported` may announce with no signer, and why. Each
+    /// is an exception the facilitator cannot fill, never a gap: a network
+    /// added without its signer fails
+    /// [`every_network_supported_announces_has_its_signers`].
+    #[cfg(feature = "xrpl")]
+    const SIGNERLESS: &[(Network, &str)] = &[
+        (
+            Network::Xrpl,
+            "relay mode: the payer signs the XRPL Payment and the facilitator only submits it; production holds no XRPL key",
+        ),
+        (
+            Network::XrplTestnet,
+            "relay mode: the payer signs the XRPL Payment and the facilitator only submits it; production holds no XRPL key",
+        ),
+    ];
+
+    /// One offline provider for every network this build knows, each family
+    /// built as production builds it (XRPL in relay mode, as production runs
+    /// it), and the address each one signs its settles with.
+    #[cfg(all(
+        feature = "solana",
+        feature = "near",
+        feature = "stellar",
+        feature = "algorand",
+        feature = "sui",
+        feature = "xrpl",
+        feature = "hedera"
+    ))]
+    async fn every_network(
+        mainnet: &PrivateKeySigner,
+        testnet: &PrivateKeySigner,
+    ) -> (Providers, HashMap<Network, String>) {
+        use crate::chain::NetworkProviderOps;
+        use crate::network::NetworkFamily;
+        let offline = "http://127.0.0.1:1/".to_string();
+        let Providers(mut map) = every_evm_network(mainnet, testnet).await;
+        let mut expected: HashMap<Network, String> = map
+            .keys()
+            .map(|n| {
+                let key = if n.is_testnet() { testnet } else { mainnet };
+                (*n, key.address().to_checksum(None))
+            })
+            .collect();
+        for (seed, &network) in Network::variants().iter().enumerate() {
+            let provider = match NetworkFamily::from(network) {
+                NetworkFamily::Evm => continue,
+                NetworkFamily::Solana => {
+                    let keypair = solana_sdk::signature::Keypair::new();
+                    expected.insert(
+                        network,
+                        solana_sdk::signer::Signer::pubkey(&keypair).to_string(),
+                    );
+                    NetworkProvider::Solana(
+                        crate::chain::solana::SolanaProvider::try_new(
+                            keypair,
+                            offline.clone(),
+                            network,
+                            200_000,
+                            1_000_000,
+                        )
+                        .unwrap(),
+                    )
+                }
+                NetworkFamily::Near => {
+                    let account = if network.is_testnet() {
+                        "uvd-test.testnet"
+                    } else {
+                        "uvd-test.near"
+                    };
+                    expected.insert(network, account.to_string());
+                    NetworkProvider::Near(
+                        crate::chain::near::NearProvider::try_new(
+                            near_crypto::SecretKey::from_random(near_crypto::KeyType::ED25519),
+                            account.to_string(),
+                            offline.clone(),
+                            network,
+                        )
+                        .unwrap(),
+                    )
+                }
+                NetworkFamily::Stellar => {
+                    let key = stellar_strkey::ed25519::PrivateKey([seed as u8 + 1; 32]);
+                    let provider = crate::chain::stellar::StellarProvider::try_new(
+                        key.to_string(),
+                        None,
+                        network,
+                    )
+                    .unwrap();
+                    expected.insert(network, provider.signer_address().to_string());
+                    NetworkProvider::Stellar(provider)
+                }
+                NetworkFamily::Algorand => {
+                    let account = algonaut::transaction::account::Account::generate();
+                    expected.insert(network, account.address().to_string());
+                    NetworkProvider::Algorand(
+                        crate::chain::algorand::AlgorandProvider::try_new(
+                            account.mnemonic(),
+                            Some(offline.clone()),
+                            network,
+                        )
+                        .unwrap(),
+                    )
+                }
+                NetworkFamily::Sui => {
+                    let provider = crate::chain::sui::SuiProvider::for_test(network);
+                    expected.insert(network, provider.signer_address().to_string());
+                    NetworkProvider::Sui(provider)
+                }
+                NetworkFamily::Xrpl => NetworkProvider::Xrpl(
+                    crate::chain::xrpl::XrplProvider::try_new(None, None, network).unwrap(),
+                ),
+                NetworkFamily::Hedera => {
+                    let mirror = "https://127.0.0.1:1/".parse().unwrap();
+                    let nodes = HashMap::from([(
+                        "127.0.0.1:1".to_string(),
+                        hiero_sdk::AccountId::new(0, 0, 3),
+                    )]);
+                    let provider = crate::chain::hedera::HederaProvider::for_health_tests(
+                        network, mirror, nodes,
+                    );
+                    expected.insert(network, provider.signer_address().to_string());
+                    NetworkProvider::Hedera(provider)
+                }
+            };
+            map.insert(network, provider);
+        }
+        (Providers(map), expected)
+    }
+
+    /// Every network `/supported` announces a settling scheme on carries the
+    /// address its settles are signed with -- every family, through the
+    /// providers production builds -- or is one of the [`SIGNERLESS`]
+    /// exceptions, which then carry none. A network added without its signer
+    /// fails here.
+    #[cfg(all(
+        feature = "solana",
+        feature = "near",
+        feature = "stellar",
+        feature = "algorand",
+        feature = "sui",
+        feature = "xrpl",
+        feature = "hedera"
+    ))]
+    #[tokio::test]
+    async fn every_network_supported_announces_has_its_signers() {
+        let mainnet = PrivateKeySigner::random();
+        let testnet = PrivateKeySigner::random();
+        let (providers, expected) = every_network(&mainnet, &testnet).await;
+        let facilitator = facilitator(providers);
+        let supported = facilitator.supported().await.unwrap();
+        let body = crate::handlers::supported_body(supported, &facilitator.settle_signers());
+        let signers = body["signers"].as_object().expect("signers");
+        let mut families = std::collections::BTreeSet::new();
+        for kind in body["kinds"].as_array().expect("kinds") {
+            let network = resolve_network(kind["network"].as_str().unwrap())
+                .unwrap_or_else(|| panic!("an unknown network announced: {kind}"));
+            let caip2 = network.to_caip2();
+            if let Some((_, why)) = SIGNERLESS.iter().find(|(n, _)| *n == network) {
+                assert!(!why.is_empty());
+                assert!(
+                    signers.get(&caip2).is_none(),
+                    "{network} is an exception and publishes a signer"
+                );
+                continue;
+            }
+            let want = expected
+                .get(&network)
+                .unwrap_or_else(|| panic!("no provider built for {network}"));
+            assert_eq!(
+                signers.get(&caip2),
+                Some(&json!([want])),
+                "{} on {network} is announced without the signer of its settles",
+                kind["scheme"]
+            );
+            families.insert(crate::networks_json::family_slug(
+                crate::network::NetworkFamily::from(network),
+            ));
+        }
+        // Every family that signs its own settles was announced and checked.
+        for family in ["evm", "svm", "near", "stellar", "algorand", "sui"] {
+            assert!(
+                families.contains(family),
+                "no {family} kind announced: {families:?}"
+            );
+        }
+        // Each exception is announced, so its reason is about a real network.
+        for (network, _) in SIGNERLESS {
+            assert!(
+                body["kinds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|k| resolve_network(k["network"].as_str().unwrap()) == Some(*network)),
+                "{network} is an exception /supported does not announce"
+            );
+        }
     }
 
     fn upto_kinds(kinds: &[SupportedPaymentKind]) -> Vec<&SupportedPaymentKind> {

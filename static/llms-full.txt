@@ -403,7 +403,9 @@ assuming a global scheme or extension applies to each network.
 | Hedera testnet | `hedera:testnet` | USDC `0.0.429274` (6) | `0.0.10576385` |
 
 Discover availability and the current network-specific `extra.feePayer` from
-`/supported`. These are facilitator accounts, not merchant destinations. Set
+`/supported`; its `signers` maps every EVM network (CAIP-2 id) to the address
+the facilitator settles from there, and native Hedera to its fee payer. These
+are facilitator accounts, not merchant destinations. Set
 `payTo` to the seller's own account. Arc supports direct EOA `exact` payments in
 x402 v1/v2; its ERC-20 USDC address is `0x3600000000000000000000000000000000000000`,
 with EIP-712 domain `USDC` / `2`. Its 18-decimal gas view is the same balance;

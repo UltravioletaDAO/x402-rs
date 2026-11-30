@@ -660,6 +660,245 @@ mod tests {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // No release drops a network, scheme or token from /supported unannounced
+    // ------------------------------------------------------------------------
+
+    /// Every key `body` announces: `<scheme> <network>` per kind, the network
+    /// by its CAIP-2 id when it is one this build knows (both spellings name
+    /// one key), and `<scheme> <network> <token>` per token symbol it lists.
+    /// Symbols, not addresses: Sui's are `0x` + 64 hex, which the pre-commit
+    /// hook refuses, and a token moving to a new contract is not a retirement.
+    fn supported_keys(body: &Value) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        for kind in body["kinds"].as_array().expect("kinds") {
+            let scheme = kind["scheme"].as_str().expect("scheme");
+            let raw = kind["network"].as_str().expect("network");
+            let network = resolve_network(raw)
+                .map(|n| n.to_caip2())
+                .unwrap_or_else(|| raw.to_string());
+            keys.insert(format!("{scheme} {network}"));
+            for token in kind["extra"]["tokens"].as_array().into_iter().flatten() {
+                if let Some(symbol) = token["token"].as_str() {
+                    keys.insert(format!("{scheme} {network} {symbol}"));
+                }
+            }
+        }
+        keys
+    }
+
+    /// `/supported` as this build announces it in production's profile, from
+    /// the functions the providers and `FacilitatorLocal::supported` call:
+    /// `exact` with its tokens on every network `exactServed`, `upto` where
+    /// the Permit2 proxy has code, the NEAR `escrow` (`ENABLE_NEAR_ESCROW`),
+    /// and the x402r `escrow` and `commerce` kinds of every declared
+    /// operator (`ENABLE_PAYMENT_OPERATOR`; which operators verify on chain
+    /// is decided at runtime, so all of them count here). `ENABLE_ZAMA` off.
+    #[cfg(all(
+        feature = "solana",
+        feature = "near",
+        feature = "stellar",
+        feature = "algorand",
+        feature = "sui",
+        feature = "xrpl",
+        feature = "hedera"
+    ))]
+    fn announced_in_production() -> Value {
+        use crate::types::{Scheme, SupportedPaymentKind, SupportedPaymentKindExtra, X402Version};
+        let with_tokens = |tokens| {
+            Some(SupportedPaymentKindExtra {
+                near_escrow: None,
+                fee_payer: None,
+                tokens: Some(tokens),
+                escrow: None,
+                facilitator_address: None,
+                are_fees_sponsored: None,
+            })
+        };
+        let mut kinds = Vec::new();
+        for &network in Network::variants() {
+            if !catalog()
+                .network(network)
+                .is_some_and(|meta| meta.exact_served)
+            {
+                continue;
+            }
+            kinds.push(SupportedPaymentKind {
+                x402_version: if network.supports_v1() {
+                    X402Version::V1
+                } else {
+                    X402Version::V2
+                },
+                scheme: Scheme::Exact,
+                network: v1_id(network),
+                network_aliases: None,
+                extra: with_tokens(served_token_infos(network)),
+            });
+            if crate::upto::types::is_proxy_deployed_on(network) {
+                kinds.push(SupportedPaymentKind {
+                    x402_version: X402Version::V2,
+                    scheme: Scheme::Upto,
+                    network: network.to_caip2(),
+                    network_aliases: None,
+                    extra: None,
+                });
+            }
+            if matches!(
+                crate::network::NetworkFamily::from(network),
+                crate::network::NetworkFamily::Near
+            ) {
+                kinds.push(SupportedPaymentKind {
+                    x402_version: X402Version::V1,
+                    scheme: Scheme::Escrow,
+                    network: v1_id(network),
+                    network_aliases: None,
+                    extra: with_tokens(crate::network::exact_payment_tokens(network)),
+                });
+            }
+        }
+        kinds.extend(crate::facilitator_local::escrow_supported_kinds(|_, _| true));
+        let kinds = crate::facilitator_local::advertise_under_both_network_forms(kinds);
+        crate::handlers::supported_body(crate::types::SupportedPaymentKindsResponse { kinds }, &[])
+    }
+
+    fn fixture_keys(json: &str) -> BTreeSet<String> {
+        supported_keys(&serde_json::from_str(json).expect("the fixture parses"))
+    }
+
+    const BASELINE_PATH: &str = "tests/fixtures/supported-baseline.json";
+    const GROW_ENV: &str = "X402_GROW_SUPPORTED_BASELINE";
+
+    fn baseline() -> Value {
+        serde_json::from_str(include_str!("../tests/fixtures/supported-baseline.json"))
+            .expect("the baseline parses")
+    }
+
+    fn retired() -> Vec<Value> {
+        let file: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/supported-retired.json"))
+                .expect("the retirement list parses");
+        file["retired"].as_array().expect("retired").clone()
+    }
+
+    /// Whether `key` (`<scheme> <network> [<token>]`) is one a retirement
+    /// covers: its network, and its scheme or `*`.
+    fn retirement_covers(retirement: &Value, key: &str) -> bool {
+        let mut parts = key.split(' ');
+        let (Some(scheme), Some(network)) = (parts.next(), parts.next()) else {
+            return false;
+        };
+        retirement["network"] == network
+            && (retirement["scheme"] == "*" || retirement["scheme"] == scheme)
+    }
+
+    /// The owner's rule after 2026-11-30: a release may add networks,
+    /// schemes and tokens to `/supported`, never drop one silently. Every
+    /// key production published at 2.60.1 (`supported-baseline.json`), at
+    /// 2.40.0 and before Celo Sepolia (the two older fixtures) is still
+    /// announced by this build, or a retirement in `supported-retired.json`
+    /// says why and in which PR it left.
+    #[cfg(all(
+        feature = "solana",
+        feature = "near",
+        feature = "stellar",
+        feature = "algorand",
+        feature = "sui",
+        feature = "xrpl",
+        feature = "hedera"
+    ))]
+    #[test]
+    fn no_release_drops_a_supported_key_without_a_retirement() {
+        let announced = supported_keys(&announced_in_production());
+        let baseline = baseline();
+        let committed: BTreeSet<String> = baseline["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .map(|k| k.as_str().expect("a key").to_string())
+            .collect();
+        if std::env::var_os(GROW_ENV).is_some() {
+            // Grows, never shrinks: a key leaves only through a retirement.
+            let mut grown = baseline.clone();
+            let keys: BTreeSet<String> = committed.union(&announced).cloned().collect();
+            grown["keys"] = json!(keys);
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BASELINE_PATH);
+            std::fs::write(&path, serde_json::to_string_pretty(&grown).unwrap() + "\n")
+                .expect("write the baseline");
+        }
+        let retired = retired();
+        let mut published = committed;
+        published.extend(fixture_keys(include_str!(
+            "../tests/fixtures/supported-2.40.0.json"
+        )));
+        published.extend(fixture_keys(include_str!(
+            "../tests/fixtures/supported-before-celo-sepolia.json"
+        )));
+        let dropped: Vec<&String> = published
+            .iter()
+            .filter(|key| !announced.contains(*key))
+            .filter(|key| !retired.iter().any(|r| retirement_covers(r, key)))
+            .collect();
+        assert!(
+            dropped.is_empty(),
+            "/supported no longer announces {dropped:?}. If that is on purpose, add a \
+             retirement (scheme, network, reason, pr) to tests/fixtures/supported-retired.json"
+        );
+    }
+
+    /// Every retirement says why and where, and is really gone: one this build
+    /// still announces is not a retirement, and its entry has to go.
+    #[cfg(all(
+        feature = "solana",
+        feature = "near",
+        feature = "stellar",
+        feature = "algorand",
+        feature = "sui",
+        feature = "xrpl",
+        feature = "hedera"
+    ))]
+    #[test]
+    fn every_retirement_says_why_and_is_gone() {
+        let announced = supported_keys(&announced_in_production());
+        let retired = retired();
+        assert!(!retired.is_empty());
+        for retirement in &retired {
+            for field in ["scheme", "network", "reason", "pr"] {
+                assert!(
+                    retirement[field].as_str().is_some_and(|v| !v.trim().is_empty()),
+                    "a retirement without its {field}: {retirement}"
+                );
+            }
+            let still: Vec<&String> = announced
+                .iter()
+                .filter(|key| retirement_covers(retirement, key))
+                .collect();
+            assert!(still.is_empty(), "{retirement} is still announced: {still:?}");
+        }
+    }
+
+    /// The guard reads both spellings of a network as one key, and a key the
+    /// code stops announcing is named.
+    #[test]
+    fn a_dropped_key_is_named_whatever_spelling_it_was_published_under() {
+        let body = json!({ "kinds": [
+            { "scheme": "exact", "network": "base", "extra": { "tokens": [{ "token": "usdc" }] } },
+            { "scheme": "exact", "network": "eip155:8453" },
+        ]});
+        assert_eq!(
+            supported_keys(&body),
+            BTreeSet::from([
+                "exact eip155:8453".to_string(),
+                "exact eip155:8453 usdc".to_string()
+            ])
+        );
+        let retirement = json!({ "scheme": "*", "network": "eip155:44787" });
+        assert!(retirement_covers(&retirement, "exact eip155:44787 usdc"));
+        assert!(!retirement_covers(&retirement, "exact eip155:42220"));
+        let only_fhe = json!({ "scheme": "fhe-transfer", "network": "eip155:11155111" });
+        assert!(retirement_covers(&only_fhe, "fhe-transfer eip155:11155111"));
+        assert!(!retirement_covers(&only_fhe, "exact eip155:11155111"));
+    }
+
     fn served_token_infos(network: Network) -> Vec<crate::types::SupportedTokenInfo> {
         match network {
             #[cfg(feature = "xrpl")]

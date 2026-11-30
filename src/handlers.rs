@@ -3961,7 +3961,8 @@ pub async fn get_rlusd_logo() -> impl IntoResponse {
 /// Returns v2 format response with:
 /// - `kinds`: List of supported payment schemes/networks (both v1 and CAIP-2 formats)
 /// - `extensions`: List of supported extensions (includes "bazaar" for discovery API)
-/// - `signers`: Network-scoped fee payer addresses for native Hedera
+/// - `signers`: per CAIP-2 network, the addresses the facilitator signs its
+///   settlements with ([`Facilitator::settle_signers`])
 #[instrument(skip_all)]
 pub async fn get_supported<A>(State(facilitator): State<A>) -> impl IntoResponse
 where
@@ -3969,7 +3970,11 @@ where
     A::Error: IntoResponse,
 {
     match facilitator.supported().await {
-        Ok(supported) => (StatusCode::OK, Json(supported_body(supported))).into_response(),
+        Ok(supported) => (
+            StatusCode::OK,
+            Json(supported_body(supported, &facilitator.settle_signers())),
+        )
+            .into_response(),
         Err(error) => error.into_response(),
     }
 }
@@ -3977,8 +3982,15 @@ where
 /// The body `GET /supported` answers with. Its own function because
 /// `GET /networks.json` is built from this very body, not from the struct
 /// before it: whatever `/supported` publishes, and only that, gets a row.
+///
+/// `settle_signers` is [`Facilitator::settle_signers`]: each network's
+/// signers are published under its CAIP-2 id (`eip155:<chainId>`,
+/// `solana:<genesis>`, `near:mainnet`...), and only for a network a kind is
+/// announced on. One key per network, never a pattern such as `eip155:*`:
+/// mainnets and testnets sign with different keys.
 pub(crate) fn supported_body(
     supported: crate::types::SupportedPaymentKindsResponse,
+    settle_signers: &[(crate::network::Network, Vec<String>)],
 ) -> serde_json::Value {
     // Convert v1 response to v2 with the extensions this deployment
     // actually serves. `durable-evidence` is advertised only when DX402
@@ -3991,15 +4003,30 @@ pub(crate) fn supported_body(
     if crate::dx402::Dx402Config::from_env().is_serviceable() {
         extensions.push(crate::dx402::EXTENSION_KEY.to_string());
     }
-    // Native Hedera uses a separate fee payer on each network.
     let mut signers: HashMap<String, Vec<String>> = HashMap::new();
+    // Each network's signers, in the order its provider rotates through them.
+    for (network, addresses) in settle_signers {
+        let caip2 = network.to_caip2();
+        if !supported.kinds.iter().any(|kind| kind.network == caip2) {
+            continue;
+        }
+        let listed = signers.entry(caip2).or_default();
+        for address in addresses {
+            if !listed.contains(address) {
+                listed.push(address.clone());
+            }
+        }
+    }
+    // Native Hedera uses a separate fee payer on each network: the one its
+    // kind names, which is also its provider's signer above.
     for kind in &supported.kinds {
         if kind.network.starts_with("hedera:") {
             if let Some(payer) = kind.extra.as_ref().and_then(|e| e.fee_payer.as_ref()) {
-                signers
-                    .entry(kind.network.clone())
-                    .or_default()
-                    .push(payer.to_string());
+                let listed = signers.entry(kind.network.clone()).or_default();
+                let payer = payer.to_string();
+                if !listed.contains(&payer) {
+                    listed.push(payer);
+                }
             }
         }
     }
@@ -4036,7 +4063,7 @@ where
     match facilitator.supported().await {
         Ok(supported) => {
             let doc = crate::networks_json::document(
-                &supported_body(supported),
+                &supported_body(supported, &facilitator.settle_signers()),
                 catalog,
                 &crate::networks_json::public_url(),
             );

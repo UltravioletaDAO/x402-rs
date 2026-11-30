@@ -1,0 +1,23 @@
+{
+  "rule": "What GET /supported stopped announcing on purpose. Each entry covers every key of its network for its scheme (\"*\": every scheme). A key that leaves /supported without an entry here fails networks_json::tests::no_release_drops_a_supported_key_without_a_retirement.",
+  "retired": [
+    {
+      "scheme": "fhe-transfer",
+      "network": "eip155:11155111",
+      "reason": "Zama FHE transfers behind ENABLE_ZAMA, off (decision 171); the scheme returns when the switch does",
+      "pr": "#117 (2.49.0, in #120)"
+    },
+    {
+      "scheme": "*",
+      "network": "eip155:44787",
+      "reason": "Celo Alfajores, shut down by Celo; Celo Sepolia (eip155:11142220) replaced it, and eip155:44787 answers 400 network_retired",
+      "pr": "#98 (2.39.1)"
+    },
+    {
+      "scheme": "*",
+      "network": "eip155:333",
+      "reason": "HyperEVM testnet was published under a wrong chain id; its eth_chainId is 998, and the network is published as eip155:998. 333 is registered to another chain",
+      "pr": "#98 (2.39.1)"
+    }
+  ]
+}

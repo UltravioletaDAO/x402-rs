@@ -286,6 +286,35 @@ impl Facilitator for NetworkProvider {
             _ => None,
         }
     }
+
+    fn settle_signers(&self) -> Vec<(Network, Vec<String>)> {
+        let signers = match self {
+            // Every key the provider rotates through (`EvmProvider::signer_addresses`),
+            // the pinned one among them: `exact`, `upto`, the escrow and
+            // commerce operators and the ERC-8004 writes all send from these.
+            // EIP-55 checksummed.
+            NetworkProvider::Evm(provider) => provider
+                .signer_addresses()
+                .iter()
+                .map(|address| address.to_checksum(None))
+                .collect(),
+            // Relay mode holds no key: the payer's own signed transaction is
+            // what goes on chain, and the facilitator only submits it.
+            #[cfg(feature = "xrpl")]
+            NetworkProvider::Xrpl(provider) => provider
+                .facilitator_address()
+                .map(|address| address.to_string())
+                .into_iter()
+                .collect(),
+            // The fee payer (SVM), relayer (NEAR), fee-paying account (Stellar,
+            // Algorand, Hedera) or gas owner (Sui) that signs each settle.
+            other => vec![other.signer_address().to_string()],
+        };
+        if signers.is_empty() {
+            return Vec::new();
+        }
+        vec![(NetworkProviderOps::network(self), signers)]
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

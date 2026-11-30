@@ -1,5 +1,29 @@
 # Changelog
 
+## [2.60.2] - 2026-11-30
+
+### /supported
+
+- `signers` names, under each network's CAIP-2 id, the address that signs
+  that network's settlements: every EVM network (`eip155:<chainId>`, the
+  mainnet key on mainnets and the testnet key on testnets, EIP-55
+  checksummed; every key of a network that rotates through several), Solana
+  and Fogo (fee payer), NEAR (relayer account), Stellar, Algorand, Sui and
+  Hedera (fee payer). Each address is derived at runtime from the key the
+  provider was built with, so a rotated key is announced as soon as it signs.
+  Until now only Hedera's was published. XRPL in relay mode holds no key and
+  publishes none.
+- Two CI tests hold the announcement:
+  - Every network `/supported` announces a settling scheme on has its signer
+    or is a named exception.
+  - No release drops a network, scheme or token from `/supported` without a
+    retirement. `tests/fixtures/supported-baseline.json` holds every key
+    production published at 2.60.1, and `tests/fixtures/supported-retired.json`
+    lists what left on purpose (Zama `fhe-transfer`, Celo Alfajores
+    `eip155:44787`, and `eip155:333`, HyperEVM testnet's wrong chain id,
+    published since 2.39.1 as `eip155:998`). The two older fixtures, 2.40.0
+    and the one from before Celo Sepolia, are checked the same way.
+
 ## [2.60.1] - 2026-11-29
 
 ### Bazaar

@@ -1096,6 +1096,8 @@ Each lists `commerce`, and `escrow` once per PaymentOperator the facilitator dec
 
 **Extensions:** the `extensions` array lists what this deployment actually serves — `bazaar`, and `durable-evidence` **only when DX402 is serviceable** (enabled *and* its store and index are configured), so no client builds against `/dx402/*` routes that would 404.
 
+**Signers:** `signers` maps each network, by its CAIP-2 id, to the addresses the facilitator sends from there: on every EVM network the address of each key it signs and settles with (the mainnet key on mainnets, the testnet key on testnets; EIP-55 checksummed, derived from the key at runtime), and on native Hedera the fee payer account. Use it to attribute a settlement to this facilitator; it is never a `payTo`.
+
 **Response includes both v1 and v2 formats:**
 - v1: `"network": "base"` (string enum)
 - v2: `"network": "eip155:8453"` (CAIP-2 format)

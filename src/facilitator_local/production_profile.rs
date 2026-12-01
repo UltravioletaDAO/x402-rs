@@ -283,6 +283,10 @@ pub(crate) struct TaskEnvironment {
     code: String,
     /// The locals a conditional branch picks (`cond ? local.x : []`).
     conditional_locals: BTreeSet<String>,
+    /// The `name` expressions of the `{ name, value }` objects whose name is
+    /// not a plain literal (`"A_${x}"`, `k`, a call): which variables they
+    /// set cannot be read without evaluating the Terraform.
+    computed_names: Vec<String>,
     variables: Variables,
 }
 
@@ -322,11 +326,15 @@ impl TaskEnvironment {
 
     fn from_sources(sources: &[String], variables: Variables) -> Self {
         let mut entries: BTreeMap<String, Vec<EnvEntry>> = BTreeMap::new();
+        let mut computed_names = Vec::new();
         let mut code = String::new();
         for source in sources {
             let text = code_only(source);
-            for (name, entry) in env_entries(&text) {
-                entries.entry(name).or_default().push(entry);
+            for found in env_entries(&text) {
+                match found {
+                    Ok((name, entry)) => entries.entry(name).or_default().push(entry),
+                    Err(expression) => computed_names.push(expression),
+                }
             }
             code.push_str(&text);
             code.push('\n');
@@ -336,6 +344,7 @@ impl TaskEnvironment {
             entries,
             code,
             conditional_locals,
+            computed_names,
             variables,
         }
     }
@@ -346,8 +355,27 @@ impl TaskEnvironment {
     /// secret, a conditional, a form it does not read, two different values
     /// -- fails naming the variable: it never falls back to the default.
     pub(crate) fn get(&self, name: &str) -> Option<String> {
+        assert!(
+            self.computed_names.is_empty(),
+            "terraform/environments/production sets environment variables whose name is not a \
+             plain literal (name = {}): this test cannot tell whether one of them is {name}",
+            self.computed_names.join(", name = ")
+        );
         let found: &[EnvEntry] = self.entries.get(name).map_or(&[], Vec::as_slice);
-        let mentions = self.code.matches(&format!("\"{name}\"")).count();
+        // Every mention of the name as a word, quoted or not (a map key, a
+        // local), outside comments and heredocs: each must be an object read.
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mentions = self
+            .code
+            .match_indices(name)
+            .filter(|(at, _)| {
+                !self.code[..*at].chars().next_back().is_some_and(word)
+                    && !self.code[at + name.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(word)
+            })
+            .count();
         assert!(
             mentions <= found.len(),
             "{name} appears {mentions} times in terraform/environments/production but only {} \
@@ -452,8 +480,9 @@ fn code_only(text: &str) -> String {
 }
 
 /// Every object of `code` that names an environment variable
-/// (`name = "VAR"`), read whole.
-fn env_entries(code: &str) -> Vec<(String, EnvEntry)> {
+/// (`name = "VAR"`), read whole; `Err` with the expression for one whose
+/// name is not a plain literal.
+fn env_entries(code: &str) -> Vec<Result<(String, EnvEntry), String>> {
     // Each open bracket: its kind, where its body starts, whether it opens
     // (or sits in) a conditional's branch, and for a list, the attribute it
     // is assigned to.
@@ -513,7 +542,7 @@ fn env_entries(code: &str) -> Vec<(String, EnvEntry)> {
         }
     }
 
-    fn env_entry(body: &str, open: &Open) -> Option<(String, EnvEntry)> {
+    fn env_entry(body: &str, open: &Open) -> Option<Result<(String, EnvEntry), String>> {
         let mut name = None;
         let mut value = None;
         let mut secret = false;
@@ -532,8 +561,11 @@ fn env_entries(code: &str) -> Vec<(String, EnvEntry)> {
                 _ => {}
             }
         }
-        let name = name?;
-        let name = quoted(&name)?;
+        let expression = name?;
+        let Some(name) = quoted(&expression) else {
+            // A computed name on an object that sets a value: unreadable.
+            return (value.is_some() || secret).then_some(Err(expression));
+        };
         if name.is_empty()
             || !name
                 .chars()
@@ -541,7 +573,7 @@ fn env_entries(code: &str) -> Vec<(String, EnvEntry)> {
         {
             return None;
         }
-        Some((
+        Some(Ok((
             name.to_string(),
             EnvEntry {
                 value,
@@ -549,7 +581,7 @@ fn env_entries(code: &str) -> Vec<(String, EnvEntry)> {
                 conditional: open.conditional,
                 local: open.list_of.clone(),
             },
-        ))
+        )))
     }
     entries
 }
@@ -946,6 +978,35 @@ locals {
         environment_map = { "ENABLE_UPTO" = "false" }
 "#;
         environment(&[main]).get("ENABLE_UPTO");
+    }
+
+    /// A local map walked into `{ name, value }` objects by a `for`: the
+    /// object's name is computed, so no variable can be read for certain.
+    #[test]
+    #[should_panic(expected = "name = k")]
+    fn a_computed_name_fails_naming_its_expression() {
+        let hedera = r#"
+  hedera_admissions = { HEDERA_ADMISSIONS_ENABLED_MAINNET = "false" }
+  hedera_environment = [for k, v in local.hedera_admissions : { name = k, value = v }]
+"#;
+        environment(&[hedera]).get("ENABLE_UPTO");
+    }
+
+    /// The name as a bare map key is a mention the reader does not read as a
+    /// declaration: it fails naming the variable.
+    #[test]
+    #[should_panic(expected = "HEDERA_ADMISSIONS_ENABLED_MAINNET appears 1 times")]
+    fn an_unquoted_mention_fails_naming_it() {
+        let hedera = "  hedera_admissions = { HEDERA_ADMISSIONS_ENABLED_MAINNET = \"false\" }\n";
+        environment(&[hedera]).get("HEDERA_ADMISSIONS_ENABLED_MAINNET");
+    }
+
+    /// An interpolated name fails too, naming the expression.
+    #[test]
+    #[should_panic(expected = "HEDERA_ADMISSIONS_ENABLED_${net}")]
+    fn an_interpolated_name_fails_naming_its_expression() {
+        let hedera = "  { name = \"HEDERA_ADMISSIONS_ENABLED_${net}\", value = \"false\" },\n";
+        environment(&[hedera]).get("HEDERA_ADMISSIONS_ENABLED_MAINNET");
     }
 
     /// A value the reader cannot resolve is a failure naming it, never a guess.

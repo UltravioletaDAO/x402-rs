@@ -436,12 +436,27 @@ where
         }
 
         // Add x402r escrow/commerce scheme support (PaymentOperator-based escrow)
-        // Dynamically advertise all networks with deployed PaymentOperator contracts
-        // Only if ENABLE_PAYMENT_OPERATOR=true
+        // on the networks with deployed PaymentOperator contracts, while
+        // ENABLE_PAYMENT_OPERATOR=true -- and only where this facilitator has
+        // the EVM provider that settles them. Escrow sends every call from
+        // that provider's pinned signer (`payment_operator::operator`); on a
+        // network without one, every escrow settle answers `ProviderNotFound`,
+        // and a buyer who signed an authorization there finds out only then.
+        // Ethereum Sepolia was announced that way until 2.60.3: its contracts
+        // are deployed, but production configures no RPC for it.
         if crate::payment_operator::is_enabled() {
-            kinds.extend(escrow_supported_kinds(
-                crate::payment_operator::autoverify::is_verified,
-            ));
+            kinds.extend(
+                escrow_supported_kinds(crate::payment_operator::autoverify::is_verified)
+                    .into_iter()
+                    .filter(|kind| {
+                        resolve_network(&kind.network).is_some_and(|network| {
+                            self.provider_map
+                                .by_network(network)
+                                .and_then(|provider| provider.upto_settling_address())
+                                .is_some()
+                        })
+                    }),
+            );
         }
 
         // Add upto scheme support (Permit2-based variable amount settlement)
@@ -786,6 +801,19 @@ where
         }
     }
 }
+
+/// `/supported` the way production builds it, for the tests that guard it.
+#[cfg(all(
+    test,
+    feature = "solana",
+    feature = "near",
+    feature = "stellar",
+    feature = "algorand",
+    feature = "sui",
+    feature = "xrpl",
+    feature = "hedera"
+))]
+pub(crate) mod production_profile;
 
 #[cfg(test)]
 mod supported_advertisement_tests {
@@ -1556,6 +1584,26 @@ mod escrow_supported_tests {
         }
     }
 
+    /// An offline EVM provider on every escrow network: `supported()`
+    /// announces escrow only where a provider settles it. Nothing listens on
+    /// the RPC; announcing reads no chain.
+    async fn escrow_providers() -> crate::payment_operator::test_rpc::Providers {
+        let key = alloy::signers::local::PrivateKeySigner::random();
+        let mut map = HashMap::new();
+        for &network in crate::payment_operator::addresses::ESCROW_NETWORKS {
+            let provider = crate::chain::evm::EvmProvider::try_new(
+                alloy::network::EthereumWallet::from(key.clone()),
+                "http://127.0.0.1:1/",
+                true,
+                network,
+            )
+            .await
+            .expect("an offline provider");
+            map.insert(network, crate::chain::NetworkProvider::Evm(provider));
+        }
+        crate::payment_operator::test_rpc::Providers(map)
+    }
+
     /// A compliance checker `supported()` never consults.
     pub(super) struct NoScreening;
 
@@ -1593,7 +1641,7 @@ mod escrow_supported_tests {
     async fn supported_announces_an_arc_operator_only_once_it_verified() {
         use crate::payment_operator::autoverify::{self, Verdict};
         let facilitator = FacilitatorLocal::new(
-            crate::payment_operator::test_rpc::Providers(HashMap::new()),
+            escrow_providers().await,
             Arc::new(Box::new(NoScreening) as Box<dyn ComplianceChecker>),
         );
         let _flags = crate::payment_operator::test_rpc::ESCROW_FLAGS
@@ -1653,6 +1701,46 @@ mod escrow_supported_tests {
         match previous {
             Some(v) => std::env::set_var("ENABLE_PAYMENT_OPERATOR", v),
             None => std::env::remove_var("ENABLE_PAYMENT_OPERATOR"),
+        }
+    }
+
+    /// Escrow and commerce are announced only on a network with the EVM
+    /// provider that settles them. Ethereum Sepolia has its contracts
+    /// deployed but no provider in production, and until 2.60.3 it was
+    /// announced with nothing to settle a payment there.
+    #[tokio::test]
+    async fn escrow_is_announced_only_where_a_provider_settles_it() {
+        let crate::payment_operator::test_rpc::Providers(mut map) = escrow_providers().await;
+        assert!(map.remove(&Network::EthereumSepolia).is_some());
+        let facilitator = FacilitatorLocal::new(
+            crate::payment_operator::test_rpc::Providers(map),
+            Arc::new(Box::new(NoScreening) as Box<dyn ComplianceChecker>),
+        );
+        let kinds = {
+            let _flags = crate::payment_operator::test_rpc::ESCROW_FLAGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let previous = std::env::var("ENABLE_PAYMENT_OPERATOR").ok();
+            std::env::set_var("ENABLE_PAYMENT_OPERATOR", "true");
+            let kinds = facilitator.supported().await.unwrap().kinds;
+            match previous {
+                Some(v) => std::env::set_var("ENABLE_PAYMENT_OPERATOR", v),
+                None => std::env::remove_var("ENABLE_PAYMENT_OPERATOR"),
+            }
+            kinds
+        };
+        let announced = |name: &str, scheme: Scheme| {
+            kinds
+                .iter()
+                .any(|k| k.network == name && k.scheme == scheme)
+        };
+        for name in ["ethereum-sepolia", "eip155:11155111"] {
+            assert!(!announced(name, Scheme::Escrow), "escrow on {name}");
+            assert!(!announced(name, Scheme::Commerce), "commerce on {name}");
+        }
+        for name in ["base-sepolia", "eip155:84532", "base", "eip155:8453"] {
+            assert!(announced(name, Scheme::Escrow), "escrow on {name}");
+            assert!(announced(name, Scheme::Commerce), "commerce on {name}");
         }
     }
 
@@ -1766,14 +1854,15 @@ mod escrow_supported_tests {
     /// other one `{}` -- not an absent field, which is what a facilitator
     /// older than the announcement publishes -- each with its version, and no
     /// other kind carries either. Written out here, lowercase as announced, so
-    /// a table and an announcement that drifted together still go red. No
-    /// chain provider is configured here, so `exact` and the NEAR `escrow`
-    /// kind are not in this body; neither builds an `EscrowSupportedInfo`.
+    /// a table and an announcement that drifted together still go red. Only
+    /// the escrow networks' EVM providers are configured here, so the NEAR
+    /// `escrow` kind is not in this body, and `exact` builds no
+    /// `EscrowSupportedInfo`.
     #[tokio::test]
     async fn supported_announces_the_declared_lifecycle_signers_with_their_version() {
         use crate::payment_operator::autoverify::{self, Verdict};
         let facilitator = FacilitatorLocal::new(
-            crate::payment_operator::test_rpc::Providers(HashMap::new()),
+            escrow_providers().await,
             Arc::new(Box::new(NoScreening) as Box<dyn ComplianceChecker>),
         );
         let _flags = crate::payment_operator::test_rpc::ESCROW_FLAGS
@@ -2039,7 +2128,7 @@ mod spec_announcement_tests {
 
     /// One offline provider for every EVM network, on production's split of
     /// keys: `mainnet` signs every mainnet, `testnet` every testnet.
-    async fn every_evm_network(
+    pub(super) async fn every_evm_network(
         mainnet: &PrivateKeySigner,
         testnet: &PrivateKeySigner,
     ) -> Providers {
@@ -2165,119 +2254,6 @@ mod spec_announcement_tests {
         ),
     ];
 
-    /// One offline provider for every network this build knows, each family
-    /// built as production builds it (XRPL in relay mode, as production runs
-    /// it), and the address each one signs its settles with.
-    #[cfg(all(
-        feature = "solana",
-        feature = "near",
-        feature = "stellar",
-        feature = "algorand",
-        feature = "sui",
-        feature = "xrpl",
-        feature = "hedera"
-    ))]
-    async fn every_network(
-        mainnet: &PrivateKeySigner,
-        testnet: &PrivateKeySigner,
-    ) -> (Providers, HashMap<Network, String>) {
-        use crate::chain::NetworkProviderOps;
-        use crate::network::NetworkFamily;
-        let offline = "http://127.0.0.1:1/".to_string();
-        let Providers(mut map) = every_evm_network(mainnet, testnet).await;
-        let mut expected: HashMap<Network, String> = map
-            .keys()
-            .map(|n| {
-                let key = if n.is_testnet() { testnet } else { mainnet };
-                (*n, key.address().to_checksum(None))
-            })
-            .collect();
-        for (seed, &network) in Network::variants().iter().enumerate() {
-            let provider = match NetworkFamily::from(network) {
-                NetworkFamily::Evm => continue,
-                NetworkFamily::Solana => {
-                    let keypair = solana_sdk::signature::Keypair::new();
-                    expected.insert(
-                        network,
-                        solana_sdk::signer::Signer::pubkey(&keypair).to_string(),
-                    );
-                    NetworkProvider::Solana(
-                        crate::chain::solana::SolanaProvider::try_new(
-                            keypair,
-                            offline.clone(),
-                            network,
-                            200_000,
-                            1_000_000,
-                        )
-                        .unwrap(),
-                    )
-                }
-                NetworkFamily::Near => {
-                    let account = if network.is_testnet() {
-                        "uvd-test.testnet"
-                    } else {
-                        "uvd-test.near"
-                    };
-                    expected.insert(network, account.to_string());
-                    NetworkProvider::Near(
-                        crate::chain::near::NearProvider::try_new(
-                            near_crypto::SecretKey::from_random(near_crypto::KeyType::ED25519),
-                            account.to_string(),
-                            offline.clone(),
-                            network,
-                        )
-                        .unwrap(),
-                    )
-                }
-                NetworkFamily::Stellar => {
-                    let key = stellar_strkey::ed25519::PrivateKey([seed as u8 + 1; 32]);
-                    let provider = crate::chain::stellar::StellarProvider::try_new(
-                        key.to_string(),
-                        None,
-                        network,
-                    )
-                    .unwrap();
-                    expected.insert(network, provider.signer_address().to_string());
-                    NetworkProvider::Stellar(provider)
-                }
-                NetworkFamily::Algorand => {
-                    let account = algonaut::transaction::account::Account::generate();
-                    expected.insert(network, account.address().to_string());
-                    NetworkProvider::Algorand(
-                        crate::chain::algorand::AlgorandProvider::try_new(
-                            account.mnemonic(),
-                            Some(offline.clone()),
-                            network,
-                        )
-                        .unwrap(),
-                    )
-                }
-                NetworkFamily::Sui => {
-                    let provider = crate::chain::sui::SuiProvider::for_test(network);
-                    expected.insert(network, provider.signer_address().to_string());
-                    NetworkProvider::Sui(provider)
-                }
-                NetworkFamily::Xrpl => NetworkProvider::Xrpl(
-                    crate::chain::xrpl::XrplProvider::try_new(None, None, network).unwrap(),
-                ),
-                NetworkFamily::Hedera => {
-                    let mirror = "https://127.0.0.1:1/".parse().unwrap();
-                    let nodes = HashMap::from([(
-                        "127.0.0.1:1".to_string(),
-                        hiero_sdk::AccountId::new(0, 0, 3),
-                    )]);
-                    let provider = crate::chain::hedera::HederaProvider::for_health_tests(
-                        network, mirror, nodes,
-                    );
-                    expected.insert(network, provider.signer_address().to_string());
-                    NetworkProvider::Hedera(provider)
-                }
-            };
-            map.insert(network, provider);
-        }
-        (Providers(map), expected)
-    }
-
     /// Every network `/supported` announces a settling scheme on carries the
     /// address its settles are signed with -- every family, through the
     /// providers production builds -- or is one of the [`SIGNERLESS`]
@@ -2296,7 +2272,8 @@ mod spec_announcement_tests {
     async fn every_network_supported_announces_has_its_signers() {
         let mainnet = PrivateKeySigner::random();
         let testnet = PrivateKeySigner::random();
-        let (providers, expected) = every_network(&mainnet, &testnet).await;
+        let (providers, expected) =
+            super::production_profile::every_network(&mainnet, &testnet).await;
         let facilitator = facilitator(providers);
         let supported = facilitator.supported().await.unwrap();
         let body = crate::handlers::supported_body(supported, &facilitator.settle_signers());
@@ -2327,8 +2304,9 @@ mod spec_announcement_tests {
                 crate::network::NetworkFamily::from(network),
             ));
         }
-        // Every family that signs its own settles was announced and checked.
-        for family in ["evm", "svm", "near", "stellar", "algorand", "sui"] {
+        // Every family that signs or pays for its own settles was announced
+        // and checked.
+        for family in ["evm", "svm", "near", "stellar", "algorand", "sui", "hedera"] {
             assert!(
                 families.contains(family),
                 "no {family} kind announced: {families:?}"
@@ -2344,6 +2322,80 @@ mod spec_announcement_tests {
                     .any(|k| resolve_network(k["network"].as_str().unwrap()) == Some(*network)),
                 "{network} is an exception /supported does not announce"
             );
+        }
+    }
+
+    /// The same, on `/supported` as production builds it: only the networks
+    /// it builds a provider for, with `ENABLE_UPTO`, `ENABLE_PAYMENT_OPERATOR`,
+    /// the NEAR escrow and `ENABLE_ZAMA` as the production Terraform sets
+    /// them. A scheme announced on a network with nothing to sign its settles
+    /// (escrow on Ethereum Sepolia until 2.60.3; `fhe-transfer` there if Zama
+    /// were switched on) fails here.
+    #[cfg(all(
+        feature = "solana",
+        feature = "near",
+        feature = "stellar",
+        feature = "algorand",
+        feature = "sui",
+        feature = "xrpl",
+        feature = "hedera"
+    ))]
+    #[tokio::test]
+    async fn every_network_production_announces_carries_its_signer() {
+        let production = super::production_profile::production_supported().await;
+        let body = &production.body;
+        let signers = body["signers"].as_object().expect("signers");
+        let mut unsigned = std::collections::BTreeMap::new();
+        for kind in body["kinds"].as_array().expect("kinds") {
+            let network = resolve_network(kind["network"].as_str().unwrap())
+                .unwrap_or_else(|| panic!("an unknown network announced: {kind}"));
+            if SIGNERLESS.iter().any(|(n, _)| *n == network) {
+                continue;
+            }
+            let want = production
+                .signers_from_keys
+                .get(&network)
+                .map(|s| json!([s]));
+            if want.is_none() || signers.get(&network.to_caip2()) != want.as_ref() {
+                unsigned
+                    .entry(network.to_caip2())
+                    .or_insert_with(std::collections::BTreeSet::new)
+                    .insert(kind["scheme"].as_str().unwrap_or_default().to_string());
+            }
+        }
+        assert!(
+            unsigned.is_empty(),
+            "announced without the signer of its settles: {unsigned:?}"
+        );
+    }
+
+    /// An XRPL provider never signs: the payer signs the Payment and the
+    /// facilitator relays it. So even with a seed configured it names no
+    /// signer and no fee payer -- the address the seed derives would be one
+    /// that never signs nor pays anything.
+    #[cfg(feature = "xrpl")]
+    #[tokio::test]
+    async fn an_xrpl_provider_with_a_seed_names_no_signer_and_no_fee_payer() {
+        for network in [Network::Xrpl, Network::XrplTestnet] {
+            let provider = crate::chain::xrpl::XrplProvider::try_new(
+                Some("sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r".to_string()),
+                None,
+                network,
+            )
+            .unwrap();
+            assert!(provider.facilitator_address().is_some(), "the seed is read");
+            let provider = NetworkProvider::Xrpl(provider);
+            assert!(provider.settle_signers().is_empty(), "{network}");
+            let facilitator = facilitator(Providers(HashMap::from([(network, provider)])));
+            let supported = facilitator.supported().await.unwrap();
+            for kind in &supported.kinds {
+                assert!(
+                    kind.extra.as_ref().is_none_or(|e| e.fee_payer.is_none()),
+                    "{network}: {kind:?}"
+                );
+            }
+            let body = crate::handlers::supported_body(supported, &facilitator.settle_signers());
+            assert!(body["signers"].get(&network.to_caip2()).is_none(), "{body}");
         }
     }
 

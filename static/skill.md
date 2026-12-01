@@ -71,8 +71,11 @@ assuming a global scheme or extension applies to each network.
 | Hedera testnet | `hedera:testnet` | USDC `0.0.429274` (6) | `0.0.10576385` |
 
 Discover availability and the current network-specific `extra.feePayer` from
-`/supported`; its `signers` maps every EVM network (CAIP-2 id) to the address
-the facilitator settles from there, and native Hedera to its fee payer. These
+`/supported`; its `signers` maps each network (CAIP-2 id) to the accounts the
+facilitator signs or pays its settlements with there: every key an EVM network
+rotates through, the fee payer on Solana, Fogo and Hedera, the signing account
+on Stellar and Algorand, the gas sponsor on Sui, and the relayer on NEAR. XRPL
+lists none: the payer signs, and the facilitator only relays. These
 are facilitator accounts, not merchant destinations. Set
 `payTo` to the seller's own account. Arc supports direct EOA `exact` payments in
 x402 v1/v2; its ERC-20 USDC address is `0x3600000000000000000000000000000000000000`,

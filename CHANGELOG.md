@@ -1,5 +1,41 @@
 # Changelog
 
+## [2.60.3] - 2026-12-01
+
+### /supported
+
+- Escrow and commerce are announced only where the facilitator has the EVM
+  provider that settles them, as `upto` already was. Ethereum Sepolia
+  (`eip155:11155111`) has the x402r contracts but no provider in production,
+  so no escrow payment could settle there; it leaves `/supported`, retired in
+  `tests/fixtures/supported-retired.json`. The x402r escrow count is 13
+  networks (11 mainnets, unchanged).
+- XRPL never names a `feePayer` nor a signer, even with a seed configured:
+  the payer signs and pays for its own transaction and the facilitator only
+  relays it. Production holds no XRPL seed, so its answer does not change.
+- The `signers` description in `/docs` and `skill.md` names every family it
+  covers. In 2.60.2 it said EVM and Hedera only, and "never a configured
+  address", which NEAR's relayer and Hedera's fee payer are.
+
+### Tests
+
+- The guard that no release drops a network, scheme or token from
+  `/supported` without a retirement now checks `/supported` the way
+  production builds it: one offline provider per network production builds,
+  each provider's own `supported()`, `FacilitatorLocal::supported`, and the
+  switches the production Terraform sets (`ENABLE_UPTO`,
+  `ENABLE_PAYMENT_OPERATOR`, `ENABLE_ZAMA`, the NEAR escrow, Hedera's
+  admissions). It used to rebuild `/supported` from helper functions, and
+  missed a provider, a switch or `FacilitatorLocal::supported` dropping a key.
+  `X402_GROW_SUPPORTED_BASELINE` grows the baseline from the same view.
+- The same view checks that every network announced in production carries
+  its signer, that `config/supported_tokens.json` lists the tokens the
+  providers publish, and that every count in `config/network_capabilities.json`
+  is what `/supported` announces.
+- The signer check derives the Stellar, Sui and Hedera signers from the key
+  or account the test built the provider with, instead of asking the
+  provider, and covers Hedera.
+
 ## [2.60.2] - 2026-11-30
 
 ### /supported

@@ -66,9 +66,21 @@ struct Capability {
     networks: Vec<Network>,
 }
 
-/// The served networks: one row per network `/supported` can name.
+/// The served networks: one row per network production serves anything on.
+/// `/supported` names a network only where production builds its provider
+/// (`exactServed`): `exact` by the provider itself, the NEAR `escrow` by
+/// the NEAR provider, `upto`, `escrow` and `commerce` by
+/// `FacilitatorLocal::supported` where that provider settles them, and
+/// `fhe-transfer` not at all while `ENABLE_ZAMA` is off. ERC-8004 runs on
+/// its own registries with or without one: Ethereum Sepolia, where production
+/// builds no payment provider, is served for ERC-8004 alone.
 fn served() -> Vec<Network> {
-    Network::variants().to_vec()
+    let erc8004 = erc8004::supported_networks();
+    Network::variants()
+        .iter()
+        .copied()
+        .filter(|n| exact_served(*n) || erc8004.contains(n))
+        .collect()
 }
 
 /// `exactServed` for `network`, from the registry. A served network without an
@@ -110,14 +122,17 @@ fn capabilities() -> Vec<Capability> {
         .filter(|n| crate::upto::types::is_proxy_deployed_on(*n))
         .collect();
     // `escrow_supported_kinds_from`: one `commerce` entry per network of
-    // ESCROW_NETWORKS with an address table. The `escrow` entries (one per
-    // declared operator) are not a capability of their own here: every such
-    // network declares one, and which canonical ones pass the on-chain
-    // self-check is decided at runtime, not in the code.
+    // ESCROW_NETWORKS with an address table, announced by
+    // `FacilitatorLocal::supported` only where the EVM provider that settles
+    // it is built. The `escrow` entries (one per declared operator) are not a
+    // capability of their own here: every such network declares one, and
+    // which canonical ones pass the on-chain self-check is decided at
+    // runtime, not in the code.
     let escrow_x402r: Vec<Network> = ESCROW_NETWORKS
         .iter()
         .copied()
         .filter(|n| OperatorAddresses::for_network(*n).is_some())
+        .filter(|n| exact_served(*n))
         .collect();
     let escrow_near: Vec<Network> = served
         .iter()
@@ -139,8 +154,8 @@ fn capabilities() -> Vec<Capability> {
     vec![
         Capability {
             key: "served",
-            description: "Named by /supported under any scheme in production.",
-            decided_by: "Network::variants() under the production features",
+            description: "Served in production: named by /supported under any scheme, or an ERC-8004 network.",
+            decided_by: "Network::variants() under the production features: exactServed (production builds the provider /supported announces from) or erc8004::supported_networks",
             networks: served,
         },
         Capability {
@@ -158,7 +173,7 @@ fn capabilities() -> Vec<Capability> {
         Capability {
             key: "escrow_x402r",
             description: "x402r escrow through a PaymentOperator: /supported publishes `commerce` there.",
-            decided_by: "payment_operator::addresses::ESCROW_NETWORKS with OperatorAddresses::for_network",
+            decided_by: "payment_operator::addresses::ESCROW_NETWORKS with OperatorAddresses::for_network, where production builds the EVM provider (exactServed)",
             networks: escrow_x402r,
         },
         Capability {
@@ -432,16 +447,17 @@ mod tests {
     }
 
     /// The registry's `exactServed: false` is the only thing that keeps a
-    /// served network out of payments, and such a network is served for some
-    /// other scheme (Ethereum Sepolia today: escrow and commerce, with no
-    /// `RPC_URL_ETHEREUM_SEPOLIA` in production). A row for a network nothing
-    /// is served on would be a row `/supported` never shows.
+    /// served network out of payments, and such a network is served for
+    /// something else (Ethereum Sepolia today: ERC-8004 alone, with no
+    /// `RPC_URL_ETHEREUM_SEPOLIA` in production, so no scheme of
+    /// `/supported`). A row for a network nothing is served on would be a
+    /// row nothing serves.
     #[test]
     fn a_served_network_without_payments_is_served_for_another_scheme() {
         let manifest = manifest();
         let served = capability(&manifest, "served");
         let payments = capability(&manifest, "payments");
-        let schemes: BTreeSet<String> = ["upto", "escrow_x402r", "escrow_near"]
+        let schemes: BTreeSet<String> = ["upto", "escrow_x402r", "escrow_near", "erc8004"]
             .iter()
             .flat_map(|key| capability(&manifest, key))
             .collect();
@@ -452,6 +468,54 @@ mod tests {
                 "{id} is out of payments only by exactServed"
             );
             assert!(schemes.contains(id), "{id} is served for no scheme at all");
+        }
+    }
+
+    /// Each capability is what `/supported`, as production builds it,
+    /// announces: the networks it names, those with `exact`, `upto` and
+    /// `commerce`, and those with the NEAR `escrow`
+    /// ([`crate::facilitator_local::production_profile`]). The manifest is
+    /// computed from the rules `/supported` follows; this holds the rules to
+    /// the answer, so a count can no longer name a network `/supported`
+    /// does not.
+    #[tokio::test]
+    async fn every_capability_is_what_production_supported_announces() {
+        let body = crate::facilitator_local::production_profile::production_supported()
+            .await
+            .body;
+        let announced = |scheme: Option<&str>, family: Option<&str>| {
+            body["kinds"]
+                .as_array()
+                .expect("kinds")
+                .iter()
+                .filter(|k| scheme.is_none_or(|s| k["scheme"] == s))
+                .filter_map(|k| crate::network::resolve_network(k["network"].as_str().unwrap()))
+                .filter(|n| family.is_none_or(|f| family_slug(NetworkFamily::from(*n)) == f))
+                .map(v1_id)
+                .collect::<BTreeSet<String>>()
+        };
+        let manifest = manifest();
+        let served = capability(&manifest, "served");
+        let named = announced(None, None);
+        assert!(named.is_subset(&served), "/supported names {named:?}");
+        let erc8004 = capability(&manifest, "erc8004");
+        for id in served.difference(&named) {
+            assert!(
+                erc8004.contains(id),
+                "{id} is served, but /supported does not name it and ERC-8004 does not run there"
+            );
+        }
+        for (key, live) in [
+            ("payments", announced(Some("exact"), None)),
+            ("upto", announced(Some("upto"), None)),
+            ("escrow_x402r", announced(Some("commerce"), None)),
+            ("escrow_near", announced(Some("escrow"), Some("near"))),
+        ] {
+            assert_eq!(
+                capability(&manifest, key),
+                live,
+                "`{key}` in {MANIFEST_PATH} is not what /supported announces in production"
+            );
         }
     }
 

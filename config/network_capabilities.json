@@ -34,8 +34,8 @@
   },
   "capabilities": {
     "served": {
-      "description": "Named by /supported under any scheme in production.",
-      "decided_by": "Network::variants() under the production features",
+      "description": "Served in production: named by /supported under any scheme, or an ERC-8004 network.",
+      "decided_by": "Network::variants() under the production features: exactServed (production builds the provider /supported announces from) or erc8004::supported_networks",
       "count": 45,
       "mainnets": 24,
       "testnets": 21,
@@ -403,17 +403,16 @@
     },
     "escrow_x402r": {
       "description": "x402r escrow through a PaymentOperator: /supported publishes `commerce` there.",
-      "decided_by": "payment_operator::addresses::ESCROW_NETWORKS with OperatorAddresses::for_network",
-      "count": 14,
+      "decided_by": "payment_operator::addresses::ESCROW_NETWORKS with OperatorAddresses::for_network, where production builds the EVM provider (exactServed)",
+      "count": 13,
       "mainnets": 11,
-      "testnets": 3,
+      "testnets": 2,
       "families": [
         "evm"
       ],
       "networks": [
         "base-sepolia",
         "base",
-        "ethereum-sepolia",
         "ethereum",
         "polygon",
         "arbitrum",
@@ -429,7 +428,6 @@
       "names": [
         "Base Sepolia",
         "Base",
-        "Ethereum Sepolia",
         "Ethereum",
         "Polygon",
         "Arbitrum",
@@ -457,7 +455,6 @@
       ],
       "testnet_networks": [
         "base-sepolia",
-        "ethereum-sepolia",
         "arc-testnet"
       ]
     },
@@ -910,7 +907,6 @@
       "rpcEnv": "RPC_URL_ETHEREUM_SEPOLIA",
       "capabilities": [
         "served",
-        "escrow_x402r",
         "erc8004"
       ]
     },

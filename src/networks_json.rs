@@ -687,13 +687,10 @@ mod tests {
         keys
     }
 
-    /// `/supported` as this build announces it in production's profile, from
-    /// the functions the providers and `FacilitatorLocal::supported` call:
-    /// `exact` with its tokens on every network `exactServed`, `upto` where
-    /// the Permit2 proxy has code, the NEAR `escrow` (`ENABLE_NEAR_ESCROW`),
-    /// and the x402r `escrow` and `commerce` kinds of every declared
-    /// operator (`ENABLE_PAYMENT_OPERATOR`; which operators verify on chain
-    /// is decided at runtime, so all of them count here). `ENABLE_ZAMA` off.
+    /// Every key of `/supported` as production builds it: through each
+    /// provider's own `supported()` and `FacilitatorLocal::supported`, with
+    /// the switches the production Terraform sets
+    /// ([`crate::facilitator_local::production_profile`]).
     #[cfg(all(
         feature = "solana",
         feature = "near",
@@ -703,62 +700,12 @@ mod tests {
         feature = "xrpl",
         feature = "hedera"
     ))]
-    fn announced_in_production() -> Value {
-        use crate::types::{Scheme, SupportedPaymentKind, SupportedPaymentKindExtra, X402Version};
-        let with_tokens = |tokens| {
-            Some(SupportedPaymentKindExtra {
-                near_escrow: None,
-                fee_payer: None,
-                tokens: Some(tokens),
-                escrow: None,
-                facilitator_address: None,
-                are_fees_sponsored: None,
-            })
-        };
-        let mut kinds = Vec::new();
-        for &network in Network::variants() {
-            if !catalog()
-                .network(network)
-                .is_some_and(|meta| meta.exact_served)
-            {
-                continue;
-            }
-            kinds.push(SupportedPaymentKind {
-                x402_version: if network.supports_v1() {
-                    X402Version::V1
-                } else {
-                    X402Version::V2
-                },
-                scheme: Scheme::Exact,
-                network: v1_id(network),
-                network_aliases: None,
-                extra: with_tokens(served_token_infos(network)),
-            });
-            if crate::upto::types::is_proxy_deployed_on(network) {
-                kinds.push(SupportedPaymentKind {
-                    x402_version: X402Version::V2,
-                    scheme: Scheme::Upto,
-                    network: network.to_caip2(),
-                    network_aliases: None,
-                    extra: None,
-                });
-            }
-            if matches!(
-                crate::network::NetworkFamily::from(network),
-                crate::network::NetworkFamily::Near
-            ) {
-                kinds.push(SupportedPaymentKind {
-                    x402_version: X402Version::V1,
-                    scheme: Scheme::Escrow,
-                    network: v1_id(network),
-                    network_aliases: None,
-                    extra: with_tokens(crate::network::exact_payment_tokens(network)),
-                });
-            }
-        }
-        kinds.extend(crate::facilitator_local::escrow_supported_kinds(|_, _| true));
-        let kinds = crate::facilitator_local::advertise_under_both_network_forms(kinds);
-        crate::handlers::supported_body(crate::types::SupportedPaymentKindsResponse { kinds }, &[])
+    async fn announced_in_production() -> BTreeSet<String> {
+        supported_keys(
+            &crate::facilitator_local::production_profile::production_supported()
+                .await
+                .body,
+        )
     }
 
     fn fixture_keys(json: &str) -> BTreeSet<String> {
@@ -795,8 +742,10 @@ mod tests {
     /// schemes and tokens to `/supported`, never drop one silently. Every
     /// key production published at 2.60.1 (`supported-baseline.json`), at
     /// 2.40.0 and before Celo Sepolia (the two older fixtures) is still
-    /// announced by this build, or a retirement in `supported-retired.json`
-    /// says why and in which PR it left.
+    /// announced by this build as production builds it, or a retirement in
+    /// `supported-retired.json` says why and in which PR it left. A key
+    /// dropped by a provider, by `FacilitatorLocal::supported` or by a switch
+    /// in the production Terraform is dropped here too.
     #[cfg(all(
         feature = "solana",
         feature = "near",
@@ -806,9 +755,9 @@ mod tests {
         feature = "xrpl",
         feature = "hedera"
     ))]
-    #[test]
-    fn no_release_drops_a_supported_key_without_a_retirement() {
-        let announced = supported_keys(&announced_in_production());
+    #[tokio::test]
+    async fn no_release_drops_a_supported_key_without_a_retirement() {
+        let announced = announced_in_production().await;
         let baseline = baseline();
         let committed: BTreeSet<String> = baseline["keys"]
             .as_array()
@@ -856,9 +805,9 @@ mod tests {
         feature = "xrpl",
         feature = "hedera"
     ))]
-    #[test]
-    fn every_retirement_says_why_and_is_gone() {
-        let announced = supported_keys(&announced_in_production());
+    #[tokio::test]
+    async fn every_retirement_says_why_and_is_gone() {
+        let announced = announced_in_production().await;
         let retired = retired();
         assert!(!retired.is_empty());
         for retirement in &retired {
@@ -932,8 +881,34 @@ mod tests {
     /// served, no ERC-3009), Sui listed AUSD (the Sui provider accepts USDC
     /// only) and Hedera was missing. Where production serves no `exact` entry
     /// at all (Ethereum Sepolia), the entry says so with `exactServed: false`.
-    #[test]
-    fn the_json_lists_the_tokens_supported_publishes() {
+    /// Measured on `/supported` as production builds it, through each
+    /// provider's own `supported()`: a provider that stops publishing a token
+    /// the JSON lists fails here, not only a change to the token table.
+    #[cfg(all(
+        feature = "solana",
+        feature = "near",
+        feature = "stellar",
+        feature = "algorand",
+        feature = "sui",
+        feature = "xrpl",
+        feature = "hedera"
+    ))]
+    #[tokio::test]
+    async fn the_json_lists_the_tokens_supported_publishes() {
+        let live = crate::facilitator_local::production_profile::production_supported()
+            .await
+            .body;
+        let published = |network: Network| -> BTreeSet<String> {
+            live["kinds"]
+                .as_array()
+                .expect("kinds")
+                .iter()
+                .filter(|k| k["scheme"] == "exact")
+                .filter(|k| resolve_network(k["network"].as_str().unwrap()) == Some(network))
+                .flat_map(|k| k["extra"]["tokens"].as_array().cloned().unwrap_or_default())
+                .filter_map(|t| t["token"].as_str().map(str::to_string))
+                .collect()
+        };
         let catalog = catalog();
         for (id, meta) in &catalog.networks {
             let Some(network) = resolve_network(id) else {
@@ -945,25 +920,17 @@ mod tests {
                 meta.tokens.len(),
                 "{id}: a token is listed twice"
             );
-            let expected = if meta.exact_served {
-                served_tokens(network)
-            } else {
-                BTreeSet::new()
-            };
             assert_eq!(
-                listed, expected,
+                listed,
+                published(network),
                 "{id}: config/supported_tokens.json and /supported disagree"
             );
         }
         let tokens = |id: &str| catalog.networks[id].tokens.clone();
         assert_eq!(tokens("bsc"), ["ausd"]);
-        #[cfg(feature = "sui")]
         assert_eq!(tokens("sui"), ["usdc"]);
-        #[cfg(feature = "hedera")]
-        {
-            assert_eq!(tokens("hedera:mainnet"), ["usdc"]);
-            assert_eq!(tokens("hedera:testnet"), ["usdc"]);
-        }
+        assert_eq!(tokens("hedera:mainnet"), ["usdc"]);
+        assert_eq!(tokens("hedera:testnet"), ["usdc"]);
         assert!(!catalog.networks["ethereum-sepolia"].exact_served);
     }
 

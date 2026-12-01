@@ -587,6 +587,14 @@ impl HederaProvider {
         });
     }
 
+    /// The same provider with new admissions on or off, as
+    /// `HEDERA_ADMISSIONS_ENABLED_*` sets them.
+    #[cfg(test)]
+    pub(crate) fn with_admissions(mut self, admissions: bool) -> Self {
+        self.config.admissions = admissions;
+        self
+    }
+
     /// A provider on `mirror` and `nodes` with a settlement table that always
     /// answers, for tests that need a ledger whose health they control.
     #[cfg(test)]

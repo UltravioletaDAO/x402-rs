@@ -153,3 +153,17 @@ impl Config {
         client
     }
 }
+
+#[cfg(test)]
+mod admissions_tests {
+    use super::admissions_enabled;
+
+    /// New admissions are on unless the variable says exactly "false".
+    #[test]
+    fn admissions_are_off_only_when_the_variable_says_false() {
+        assert!(admissions_enabled(None));
+        assert!(admissions_enabled(Some("true")));
+        assert!(admissions_enabled(Some("")));
+        assert!(!admissions_enabled(Some("false")));
+    }
+}

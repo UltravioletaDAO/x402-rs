@@ -34,11 +34,11 @@
   },
   "capabilities": {
     "served": {
-      "description": "Served in production: named by /supported under any scheme, or an ERC-8004 network.",
-      "decided_by": "Network::variants() under the production features: exactServed (production builds the provider /supported announces from) or erc8004::supported_networks",
-      "count": 45,
+      "description": "Served in production: production builds the network's provider, which /supported announces it through.",
+      "decided_by": "Network::variants() under the production features, with exactServed (production builds the provider)",
+      "count": 44,
       "mainnets": 24,
-      "testnets": 21,
+      "testnets": 20,
       "families": [
         "evm",
         "svm",
@@ -65,7 +65,6 @@
         "hyperevm",
         "hyperevm-testnet",
         "ethereum",
-        "ethereum-sepolia",
         "arbitrum",
         "arbitrum-sepolia",
         "unichain",
@@ -112,7 +111,6 @@
         "HyperEVM",
         "HyperEVM Testnet",
         "Ethereum",
-        "Ethereum Sepolia",
         "Arbitrum",
         "Arbitrum Sepolia",
         "Unichain",
@@ -177,7 +175,6 @@
         "optimism-sepolia",
         "celo-sepolia",
         "hyperevm-testnet",
-        "ethereum-sepolia",
         "arbitrum-sepolia",
         "unichain-sepolia",
         "near-testnet",
@@ -574,6 +571,12 @@
         "arc-testnet",
         "robinhood-testnet",
         "solana-devnet"
+      ],
+      "unserved": [
+        {
+          "id": "ethereum-sepolia",
+          "reason": "listed by erc8004::supported_networks, but production configures no RPC_URL_ETHEREUM_SEPOLIA:      configure it, or drop Sepolia from the ERC-8004 list"
+        }
       ]
     },
     "erc8004_canonical": {
@@ -906,7 +909,6 @@
       "displayName": "Ethereum Sepolia",
       "rpcEnv": "RPC_URL_ETHEREUM_SEPOLIA",
       "capabilities": [
-        "served",
         "erc8004"
       ]
     },

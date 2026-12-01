@@ -30,8 +30,12 @@
   `X402_GROW_SUPPORTED_BASELINE` grows the baseline from the same view.
 - The same view checks that every network announced in production carries
   its signer, that `config/supported_tokens.json` lists the tokens the
-  providers publish, and that every count in `config/network_capabilities.json`
-  is what `/supported` announces.
+  providers publish, and that the served, payments, `upto`, x402r escrow and
+  NEAR escrow networks of `config/network_capabilities.json` are the ones
+  `/supported` announces. The served networks are those production builds a
+  provider for: 44, Ethereum Sepolia no longer among them. Its ERC-8004 entry
+  remains listed, as a named exception, though production builds no provider
+  for it there.
 - The signer check derives the Stellar, Sui and Hedera signers from the key
   or account the test built the provider with, instead of asking the
   provider, and covers Hedera.

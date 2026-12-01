@@ -768,7 +768,22 @@ mod tests {
         if std::env::var_os(GROW_ENV).is_some() {
             // Grows, never shrinks: a key leaves only through a retirement.
             let mut grown = baseline.clone();
-            let keys: BTreeSet<String> = committed.union(&announced).cloned().collect();
+            // Not an `escrow` key on a canonical network the baseline lacks:
+            // production announces a canonical operator only once its
+            // on-chain self-check passes, and this view counts every declared
+            // one as verified, so it would add keys production never published.
+            let unverified_canonical_escrow = |key: &&String| {
+                let mut parts = key.split(' ');
+                parts.next() == Some("escrow")
+                    && parts.next().and_then(resolve_network).is_some_and(
+                        crate::payment_operator::addresses::is_canonical_v1_network,
+                    )
+            };
+            let keys: BTreeSet<String> = committed
+                .iter()
+                .chain(announced.difference(&committed).filter(|k| !unverified_canonical_escrow(k)))
+                .cloned()
+                .collect();
             grown["keys"] = json!(keys);
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BASELINE_PATH);
             std::fs::write(&path, serde_json::to_string_pretty(&grown).unwrap() + "\n")

@@ -120,7 +120,6 @@ durable-evidence and other unsupported extensions.
 |---------|----------|--------|
 | Arc Testnet | 5042002 | [faucet.circle.com](https://faucet.circle.com) |
 | Hedera Testnet | `hedera:testnet` (native) | [faucet.circle.com](https://faucet.circle.com) (USDC) |
-| Ethereum Sepolia | 11155111 | [faucet.circle.com](https://faucet.circle.com) |
 | Base Sepolia | 84532 | [faucet.circle.com](https://faucet.circle.com) |
 | Arbitrum Sepolia | 421614 | [faucet.circle.com](https://faucet.circle.com) |
 | Optimism Sepolia | 11155420 | [faucet.circle.com](https://faucet.circle.com) |

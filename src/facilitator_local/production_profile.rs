@@ -30,7 +30,12 @@ const SWITCHES: [&str; 3] = ["ENABLE_UPTO", "ENABLE_PAYMENT_OPERATOR", "ENABLE_Z
 
 /// `/supported` as production builds it.
 pub(crate) struct ProductionSupported {
-    /// The body `GET /supported` answers.
+    /// The `kinds` and `signers` `GET /supported` answers in production's
+    /// profile. Not the rest of the body: `extensions` and
+    /// `facilitatorReceipts` come from services that run beside the providers
+    /// (DX402, the receipt store), and every declared x402r operator counts as
+    /// verified, where production announces a canonical one only once its
+    /// on-chain self-check passed.
     pub(crate) body: Value,
     /// Per network, the address its settles are signed with, derived from the
     /// key the test built the provider with -- never read back from the
@@ -262,11 +267,36 @@ pub(crate) async fn every_network(
 // ---------------------------------------------------------------------------
 
 /// The production task's environment as `terraform/environments/production`
-/// declares it: every `name = "..."` / `value = ...` pair of its `.tf` files,
-/// a `var.x` resolved through `production.auto.tfvars` and then the
-/// variable's `default`, which is what an apply reads.
+/// declares it: every `{ name = "VAR", value = ... }` object of its `.tf`
+/// files, read whole (its keys in any order, across blank lines and
+/// comments), a `var.x` resolved through `production.auto.tfvars` and then
+/// the variable's `default`, which is what an apply reads.
+///
+/// What it cannot read, it never guesses: [`TaskEnvironment::get`] fails
+/// naming the variable when a declaration of it has no plain `value`, reads
+/// a secret, sits in a branch of a conditional this reader does not evaluate
+/// (`cond ? [...] : [...]`, or a local such a branch picks), or when the name
+/// appears in any other form the reader does not read as a declaration.
 pub(crate) struct TaskEnvironment {
-    values: BTreeMap<String, Vec<Result<String, String>>>,
+    entries: BTreeMap<String, Vec<EnvEntry>>,
+    /// The Terraform's code, comments and heredoc bodies blanked out.
+    code: String,
+    /// The locals a conditional branch picks (`cond ? local.x : []`).
+    conditional_locals: BTreeSet<String>,
+    variables: Variables,
+}
+
+/// One `{ name = "VAR", ... }` object.
+#[derive(Debug)]
+struct EnvEntry {
+    /// Its `value` expression, when it has one.
+    value: Option<String>,
+    /// Whether it reads a secret (`valueFrom`).
+    secret: bool,
+    /// Whether it sits inside a bracket that opens a conditional's branch.
+    conditional: bool,
+    /// The local whose list it is an element of (`locals { x = [ ... ] }`).
+    local: Option<String>,
 }
 
 impl TaskEnvironment {
@@ -275,43 +305,76 @@ impl TaskEnvironment {
         let read = |path: &Path| {
             std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
         };
-        let variables = Variables::parse(
-            &read(&dir.join("variables.tf")),
-            &read(&dir.join("production.auto.tfvars")),
-        );
         let mut files: Vec<_> = std::fs::read_dir(&dir)
             .expect("the production Terraform")
             .filter_map(|entry| entry.ok().map(|e| e.path()))
             .filter(|path| path.extension().is_some_and(|ext| ext == "tf"))
             .collect();
         files.sort();
-        Self::from_pairs(
-            files.iter().flat_map(|path| env_pairs(&read(path))),
-            &variables,
+        Self::from_sources(
+            &files.iter().map(|path| read(path)).collect::<Vec<_>>(),
+            Variables::parse(
+                &read(&dir.join("variables.tf")),
+                &read(&dir.join("production.auto.tfvars")),
+            ),
         )
     }
 
-    fn from_pairs(pairs: impl Iterator<Item = (String, String)>, variables: &Variables) -> Self {
-        let mut values: BTreeMap<String, Vec<Result<String, String>>> = BTreeMap::new();
-        for (name, expression) in pairs {
-            values
-                .entry(name)
-                .or_default()
-                .push(variables.resolve(&expression));
+    fn from_sources(sources: &[String], variables: Variables) -> Self {
+        let mut entries: BTreeMap<String, Vec<EnvEntry>> = BTreeMap::new();
+        let mut code = String::new();
+        for source in sources {
+            let text = code_only(source);
+            for (name, entry) in env_entries(&text) {
+                entries.entry(name).or_default().push(entry);
+            }
+            code.push_str(&text);
+            code.push('\n');
         }
-        Self { values }
+        let conditional_locals = conditional_locals(&code);
+        Self {
+            entries,
+            code,
+            conditional_locals,
+            variables,
+        }
     }
 
-    /// The value the task gets for `name`, or `None` when the Terraform sets
-    /// none and the code's own default applies. A value this cannot resolve,
-    /// or two different ones, fails naming the variable: it never guesses.
+    /// The value the task gets for `name`, or `None` when the Terraform does
+    /// not name it at all and the code's own default applies. Anything else
+    /// it cannot read for certain -- an expression it cannot resolve, a
+    /// secret, a conditional, a form it does not read, two different values
+    /// -- fails naming the variable: it never falls back to the default.
     pub(crate) fn get(&self, name: &str) -> Option<String> {
-        let found = self.values.get(name)?;
+        let found: &[EnvEntry] = self.entries.get(name).map_or(&[], Vec::as_slice);
+        let mentions = self.code.matches(&format!("\"{name}\"")).count();
+        assert!(
+            mentions <= found.len(),
+            "{name} appears {mentions} times in terraform/environments/production but only {} \
+             as a {{ name = \"{name}\", value = ... }} object this test reads",
+            found.len()
+        );
+        if found.is_empty() {
+            return None;
+        }
         let mut resolved = BTreeSet::new();
-        for value in found {
-            match value {
+        for entry in found {
+            let local = entry.local.as_ref();
+            assert!(
+                !entry.conditional && !local.is_some_and(|l| self.conditional_locals.contains(l)),
+                "{name} is declared in terraform/environments/production inside a conditional \
+                 this test does not evaluate"
+            );
+            assert!(
+                !entry.secret,
+                "{name} comes from a secret in terraform/environments/production"
+            );
+            let expression = entry.value.as_deref().unwrap_or_else(|| {
+                panic!("{name} is declared in terraform/environments/production without a value")
+            });
+            match self.variables.resolve(expression) {
                 Ok(value) => {
-                    resolved.insert(value.clone());
+                    resolved.insert(value);
                 }
                 Err(expression) => panic!(
                     "{name} = {expression} in terraform/environments/production: not a value this test can resolve"
@@ -327,39 +390,249 @@ impl TaskEnvironment {
     }
 }
 
-/// Every `name = "VAR"` followed, on its line or the next, by `value = expr`.
-fn env_pairs(text: &str) -> Vec<(String, String)> {
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#') && !line.starts_with("//"))
-        .collect();
-    let mut pairs = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        let Some(name) = assigned(line, "name").and_then(quoted) else {
+/// `text` with its comments (`#`, `//`, `/* */`) and heredoc bodies blanked
+/// out, line breaks kept.
+fn code_only(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut heredoc: Option<String> = None;
+    let mut block = false;
+    for line in text.split_inclusive('\n') {
+        let newline = if line.ends_with('\n') { "\n" } else { "" };
+        if let Some(tag) = &heredoc {
+            if line.trim() == tag {
+                heredoc = None;
+            }
+            out.push_str(newline);
             continue;
-        };
+        }
+        let mut kept = String::new();
+        let mut chars = line.trim_end_matches(['\n', '\r']).chars().peekable();
+        let mut in_string = false;
+        while let Some(c) = chars.next() {
+            if block {
+                if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    block = false;
+                }
+                continue;
+            }
+            if in_string {
+                kept.push(c);
+                if c == '\\' {
+                    kept.extend(chars.next());
+                } else if c == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match c {
+                '"' => {
+                    in_string = true;
+                    kept.push(c);
+                }
+                '#' => break,
+                '/' if chars.peek() == Some(&'/') => break,
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    block = true;
+                }
+                _ => kept.push(c),
+            }
+        }
+        if let Some(at) = kept.rfind("<<") {
+            let tag = kept[at + 2..].trim_start_matches('-').trim();
+            if is_identifier(tag) {
+                heredoc = Some(tag.to_string());
+            }
+        }
+        out.push_str(&kept);
+        out.push_str(newline);
+    }
+    out
+}
+
+/// Every object of `code` that names an environment variable
+/// (`name = "VAR"`), read whole.
+fn env_entries(code: &str) -> Vec<(String, EnvEntry)> {
+    // Each open bracket: its kind, where its body starts, whether it opens
+    // (or sits in) a conditional's branch, and for a list, the attribute it
+    // is assigned to.
+    struct Open {
+        kind: char,
+        body: usize,
+        conditional: bool,
+        list_of: Option<String>,
+    }
+    let mut stack: Vec<Open> = Vec::new();
+    let mut entries = Vec::new();
+    let (mut in_string, mut escaped) = (false, false);
+    let mut last: Option<char> = None;
+    for (i, c) in code.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+                last = Some('"');
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '[' | '{' | '(' => {
+                let conditional = stack.last().is_some_and(|o| o.conditional)
+                    || matches!(last, Some('?') | Some(':'));
+                let list_of = if c == '[' {
+                    assigned_to(&code[..i])
+                } else {
+                    None
+                };
+                let list_of = list_of.or_else(|| stack.last().and_then(|o| o.list_of.clone()));
+                stack.push(Open {
+                    kind: c,
+                    body: i + 1,
+                    conditional,
+                    list_of,
+                });
+            }
+            '}' | ']' | ')' => {
+                if let Some(open) = stack.pop() {
+                    if open.kind == '{' && c == '}' {
+                        if let Some(entry) = env_entry(&code[open.body..i], &open) {
+                            entries.push(entry);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !c.is_whitespace() && c != '"' {
+            last = Some(c);
+        }
+    }
+
+    fn env_entry(body: &str, open: &Open) -> Option<(String, EnvEntry)> {
+        let mut name = None;
+        let mut value = None;
+        let mut secret = false;
+        for statement in top_level_statements(body) {
+            let Some((key, expression)) = statement.split_once('=') else {
+                continue;
+            };
+            if expression.starts_with('=') {
+                continue;
+            }
+            let expression = expression.trim().to_string();
+            match key.trim().trim_matches('"') {
+                "name" => name = Some(expression),
+                "value" => value = Some(expression),
+                "valueFrom" => secret = true,
+                _ => {}
+            }
+        }
+        let name = name?;
+        let name = quoted(&name)?;
         if name.is_empty()
             || !name
                 .chars()
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
         {
+            return None;
+        }
+        Some((
+            name.to_string(),
+            EnvEntry {
+                value,
+                secret,
+                conditional: open.conditional,
+                local: open.list_of.clone(),
+            },
+        ))
+    }
+    entries
+}
+
+/// The statements of an object's body at its own level: split on line breaks
+/// and commas outside strings and nested brackets.
+fn top_level_statements(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let (mut depth, mut in_string, mut escaped) = (0i32, false, false);
+    for c in body.chars() {
+        if in_string {
+            current.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
             continue;
         }
-        // On the name's own line, or on the next one when the entry goes on
-        // there (a `valueFrom` secret has no `value` to read).
-        let continues = !line.contains('}') && !line.contains("valueFrom");
-        let value = assigned(line, "value").or_else(|| {
-            lines
-                .get(i + 1)
-                .filter(|next| continues && assigned(next, "name").is_none())
-                .and_then(|next| assigned(next, "value"))
-        });
-        if let Some(value) = value {
-            pairs.push((name.to_string(), value.to_string()));
+        match c {
+            '"' => {
+                in_string = true;
+                current.push(c);
+            }
+            '[' | '{' | '(' => {
+                depth += 1;
+                current.push(c);
+            }
+            ']' | '}' | ')' => {
+                depth -= 1;
+                current.push(c);
+            }
+            '\n' | ',' if depth == 0 => {
+                if !current.trim().is_empty() {
+                    out.push(current.trim().to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(c),
         }
     }
-    pairs
+    if !current.trim().is_empty() {
+        out.push(current.trim().to_string());
+    }
+    out
+}
+
+/// The attribute a bracket opening right after `before` is assigned to:
+/// `x` for `x = [`.
+fn assigned_to(before: &str) -> Option<String> {
+    let before = before.trim_end().strip_suffix('=')?;
+    if before.ends_with(['=', '!', '<', '>']) {
+        return None;
+    }
+    let before = before.trim_end();
+    let start = before
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(0, |i| i + 1);
+    let name = &before[start..];
+    is_identifier(name).then(|| name.to_string())
+}
+
+/// Every `local.x` one branch of a conditional picks: `cond ? local.x : ...`
+/// or `cond ? ... : local.x`.
+fn conditional_locals(code: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (at, _) in code.match_indices("local.") {
+        let before = code[..at].trim_end();
+        if !before.ends_with(['?', ':']) {
+            continue;
+        }
+        let name: String = code[at + "local.".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() {
+            out.insert(name);
+        }
+    }
+    out
 }
 
 /// The expression `key = ...` assigns on `line`, up to the `,` or `}` that
@@ -532,6 +805,7 @@ mod tests {
 variable "enable_zama" {
   description = <<-EOT
     Off by default. default = true is not this variable's default.
+    A "ENABLE_UPTO" quoted in a description is prose, not a declaration.
   EOT
   type    = bool
   default = false
@@ -566,6 +840,7 @@ nested = {
         #   name  = "ENABLE_PAYMENT_OPERATOR"
         #   value = "false"
         # },
+        /* { name = "ENABLE_SETTLEMENT_ACCOUNT", value = "false" }, */
         {
           name  = "ESCROW_LIFECYCLE_AUTH"
           value = var.escrow_lifecycle_auth
@@ -579,43 +854,132 @@ nested = {
         { name = "RPC_URL_BASE", valueFrom = "arn:aws:ssm:region:account:parameter/x" },
 "#;
 
-    fn environment(main: &str) -> TaskEnvironment {
-        TaskEnvironment::from_pairs(
-            env_pairs(main).into_iter(),
-            &Variables::parse(VARIABLES, TFVARS),
+    fn environment(sources: &[&str]) -> TaskEnvironment {
+        TaskEnvironment::from_sources(
+            &sources.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            Variables::parse(VARIABLES, TFVARS),
         )
     }
 
-    /// Literals, `var.x` through the tfvars and then the default, a commented
-    /// out block ignored, a `valueFrom` secret never read as a value.
+    /// Literals, `var.x` through the tfvars and then the default, commented
+    /// out entries ignored, a name quoted inside a heredoc not counted.
     #[test]
     fn the_task_environment_reads_values_the_way_terraform_does() {
-        let env = environment(MAIN);
+        let env = environment(&[MAIN, VARIABLES]);
         assert_eq!(env.get("ENABLE_UPTO").as_deref(), Some("true"));
         assert_eq!(env.get("ENABLE_PAYMENT_OPERATOR"), None);
+        assert_eq!(env.get("ENABLE_SETTLEMENT_ACCOUNT"), None);
         assert_eq!(env.get("ESCROW_LIFECYCLE_AUTH").as_deref(), Some("log"));
         assert_eq!(env.get("ENABLE_ZAMA").as_deref(), Some("false"));
         assert_eq!(env.get("HEDERA_ENABLED_MAINNET").as_deref(), Some("true"));
-        assert_eq!(env.get("RPC_URL_BASE"), None);
+    }
+
+    /// An object is read whole: its value before its name, and a blank line
+    /// or a comment between them, are values Terraform hands the task, so
+    /// they are read, never left to the code's default.
+    #[test]
+    fn an_object_is_read_whatever_the_order_of_its_keys() {
+        let hedera = r#"
+  hedera_environment = [
+    { name = "HEDERA_ENABLED_MAINNET", value = tostring(var.hedera_enabled_mainnet) },
+    { value = "false"
+      name = "HEDERA_ADMISSIONS_ENABLED_MAINNET" },
+    { name = "HEDERA_ADMISSIONS_ENABLED_TESTNET"
+
+      # admissions closed on testnet
+      value = "false" },
+  ]
+"#;
+        let env = environment(&[hedera]);
+        assert_eq!(
+            env.get("HEDERA_ADMISSIONS_ENABLED_MAINNET").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            env.get("HEDERA_ADMISSIONS_ENABLED_TESTNET").as_deref(),
+            Some("false")
+        );
+    }
+
+    /// A declaration in a branch of a conditional is not a value this reader
+    /// evaluates: it fails naming the variable.
+    #[test]
+    #[should_panic(
+        expected = "ENABLE_UPTO is declared in terraform/environments/production inside a conditional"
+    )]
+    fn a_declaration_in_a_conditional_list_fails_naming_it() {
+        let main = r#"
+    environment = concat([], var.enable_observability ? [
+      { name = "ENABLE_UPTO", value = "true" },
+    ] : [])
+"#;
+        environment(&[main]).get("ENABLE_UPTO");
+    }
+
+    /// The same when the conditional picks a local the declaration lives in.
+    #[test]
+    #[should_panic(
+        expected = "HEDERA_ADMISSIONS_ENABLED_MAINNET is declared in terraform/environments/production inside a conditional"
+    )]
+    fn a_declaration_in_a_conditionally_picked_local_fails_naming_it() {
+        let locals = r#"
+locals {
+  hedera_extra = [
+    { name = "HEDERA_ADMISSIONS_ENABLED_MAINNET", value = "false" },
+  ]
+}
+"#;
+        let main =
+            "environment = concat(local.base, var.hedera_closed ? local.hedera_extra : [])\n";
+        environment(&[locals, main]).get("HEDERA_ADMISSIONS_ENABLED_MAINNET");
+    }
+
+    /// A name the Terraform spells in a form this reader does not read as a
+    /// declaration fails too, instead of reading as absent.
+    #[test]
+    #[should_panic(
+        expected = "ENABLE_UPTO appears 2 times in terraform/environments/production but only 1"
+    )]
+    fn a_name_in_another_form_fails_naming_it() {
+        let main = r#"
+        { name = "ENABLE_UPTO", value = "true" },
+        environment_map = { "ENABLE_UPTO" = "false" }
+"#;
+        environment(&[main]).get("ENABLE_UPTO");
     }
 
     /// A value the reader cannot resolve is a failure naming it, never a guess.
     #[test]
     #[should_panic(expected = "HEDERA_SETTLEMENT_TABLE_NAME")]
     fn an_unresolvable_value_fails_naming_its_variable() {
-        environment(MAIN).get("HEDERA_SETTLEMENT_TABLE_NAME");
+        environment(&[MAIN]).get("HEDERA_SETTLEMENT_TABLE_NAME");
+    }
+
+    /// A secret is not a value this reader reads.
+    #[test]
+    #[should_panic(expected = "RPC_URL_BASE comes from a secret")]
+    fn a_secret_fails_naming_its_variable() {
+        environment(&[MAIN]).get("RPC_URL_BASE");
+    }
+
+    /// Nor is a declaration with no value at all.
+    #[test]
+    #[should_panic(
+        expected = "ENABLE_UPTO is declared in terraform/environments/production without a value"
+    )]
+    fn a_declaration_without_a_value_fails_naming_it() {
+        environment(&["{ name = \"ENABLE_UPTO\" },\n"]).get("ENABLE_UPTO");
     }
 
     /// Two different values for one variable fail too.
     #[test]
     #[should_panic(expected = "ENABLE_UPTO is set to")]
     fn two_values_for_one_variable_fail() {
-        let twice = format!("{MAIN}\n{{ name = \"ENABLE_UPTO\", value = \"false\" }},\n");
-        environment(&twice).get("ENABLE_UPTO");
+        environment(&[MAIN, "{ name = \"ENABLE_UPTO\", value = \"false\" },\n"]).get("ENABLE_UPTO");
     }
 
-    /// The production Terraform, read for real: the switches `/supported`
-    /// reads, and the NEAR escrow, resolve to what it says today.
+    /// The production Terraform, read for real: every variable the profile
+    /// asks for resolves, to what it says today.
     #[test]
     fn the_production_task_sets_the_switches_supported_reads() {
         let env = TaskEnvironment::production();
@@ -624,6 +988,10 @@ nested = {
         assert_eq!(env.get("ENABLE_ZAMA").as_deref(), Some("false"));
         assert_eq!(env.get("ENABLE_NEAR_ESCROW").as_deref(), Some("true"));
         assert!(env.get("NEAR_ESCROW_CONTRACTS_MAINNET").is_some());
+        assert!(env.get("NEAR_ESCROW_CONTRACTS_TESTNET").is_some());
+        assert!(env.get("NEAR_ESCROW_OPERATOR_IDS").is_some());
+        assert_eq!(env.get("HEDERA_ADMISSIONS_ENABLED_MAINNET"), None);
+        assert_eq!(env.get("HEDERA_ADMISSIONS_ENABLED_TESTNET"), None);
         assert_eq!(env.get("HEDERA_ENABLED_MAINNET").as_deref(), Some("true"));
         assert_eq!(env.get("HEDERA_ENABLED_TESTNET").as_deref(), Some("true"));
     }

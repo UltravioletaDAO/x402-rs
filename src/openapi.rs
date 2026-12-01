@@ -37,7 +37,7 @@ Ethereum, Base, Polygon, Optimism, Avalanche, Arbitrum, Celo, HyperEVM, Unichain
 ### EVM Chains (Testnet)
 Base Sepolia, Polygon Amoy, Optimism Sepolia, Avalanche Fuji, Arbitrum Sepolia, Celo Sepolia, HyperEVM Testnet, Unichain Sepolia, SKALE Base Sepolia, Robinhood Chain Testnet, Arc Testnet (`arc-testnet` / `eip155:5042002`, Circle — USDC is the native gas token; served only where `RPC_URL_ARC_TESTNET` is configured, so check `/supported` rather than this list), HashKey Chain Testnet (`hashkey-testnet` / `eip155:133`, USDC with EIP-712 domain `USD Coin` / `2`, not mainnet's name)
 
-Ethereum Sepolia is not in `/supported`: production configures no RPC for it, so nothing could settle a payment there under any scheme. Its x402r escrow contracts are deployed, and `/supported` announces them only where the facilitator has the provider that settles them (until 2.60.3 it announced them there anyway). ERC-8004 runs on it.
+Ethereum Sepolia is not in `/supported`: production configures no RPC for it, so nothing could settle a payment there under any scheme. Its x402r escrow contracts are deployed, and `/supported` announces them only where the facilitator has the provider that settles them (until 2.60.3 it announced them there anyway).
 
 ### SVM Chains (Solana Virtual Machine)
 - **Solana**: Mainnet (`solana`) and Devnet (`solana-devnet`)

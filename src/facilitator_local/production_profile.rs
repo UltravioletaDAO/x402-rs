@@ -92,11 +92,10 @@ pub(crate) async fn production_supported() -> ProductionSupported {
         } else {
             "MAINNET"
         };
-        // As `chain::hedera::config` reads it: on unless it says "false".
-        let admissions = task
-            .get(&format!("HEDERA_ADMISSIONS_ENABLED_{suffix}"))
-            .as_deref()
-            != Some("false");
+        let admissions = crate::chain::hedera::admissions_enabled(
+            task.get(&format!("HEDERA_ADMISSIONS_ENABLED_{suffix}"))
+                .as_deref(),
+        );
         if let Some(NetworkProvider::Hedera(provider)) = map.remove(&network) {
             map.insert(
                 network,

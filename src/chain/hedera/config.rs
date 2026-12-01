@@ -21,6 +21,12 @@ pub struct Config {
     pub table: String,
     pub admissions: bool,
 }
+/// Whether new Hedera admissions are on, from the raw value of
+/// `HEDERA_ADMISSIONS_ENABLED_MAINNET` / `_TESTNET`: on unless it says "false".
+pub(crate) fn admissions_enabled(raw: Option<&str>) -> bool {
+    raw != Some("false")
+}
+
 impl Config {
     pub fn payment_assets(network: Network, additional: Option<&str>) -> Result<BTreeMap<EntityId, u8>> {
         if additional.is_some_and(|s| !s.trim().is_empty()) {
@@ -124,10 +130,11 @@ impl Config {
             daily_budget,
             settle_timeout: Duration::from_secs(timeout),
             table: required("HEDERA_SETTLEMENT_TABLE_NAME")?,
-            admissions: std::env::var(format!("HEDERA_ADMISSIONS_ENABLED_{suffix}"))
-                .ok()
-                .as_deref()
-                != Some("false"),
+            admissions: admissions_enabled(
+                std::env::var(format!("HEDERA_ADMISSIONS_ENABLED_{suffix}"))
+                    .ok()
+                    .as_deref(),
+            ),
         }))
     }
     pub fn client(&self) -> Client {
@@ -144,5 +151,19 @@ impl Config {
         client.set_default_max_query_payment(Hbar::from_tinybars(0));
         client.set_request_timeout(Some(self.settle_timeout));
         client
+    }
+}
+
+#[cfg(test)]
+mod admissions_tests {
+    use super::admissions_enabled;
+
+    /// New admissions are on unless the variable says exactly "false".
+    #[test]
+    fn admissions_are_off_only_when_the_variable_says_false() {
+        assert!(admissions_enabled(None));
+        assert!(admissions_enabled(Some("true")));
+        assert!(admissions_enabled(Some("")));
+        assert!(!admissions_enabled(Some("false")));
     }
 }

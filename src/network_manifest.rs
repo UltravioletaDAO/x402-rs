@@ -66,10 +66,29 @@ struct Capability {
     networks: Vec<Network>,
 }
 
-/// The served networks: one row per network `/supported` can name.
+/// The served networks: one row per network production builds a provider
+/// for (`exactServed`). Nothing is served without one: `/supported` names a
+/// network only through its provider (`exact` by the provider itself, the
+/// NEAR `escrow` by the NEAR provider, `upto`, `escrow` and `commerce` by
+/// `FacilitatorLocal::supported` where that provider settles them;
+/// `fhe-transfer` not at all while `ENABLE_ZAMA` is off), and every ERC-8004
+/// handler asks the provider map for the network's EVM provider.
 fn served() -> Vec<Network> {
-    Network::variants().to_vec()
+    Network::variants()
+        .iter()
+        .copied()
+        .filter(|n| exact_served(*n))
+        .collect()
 }
+
+/// ERC-8004 networks (`erc8004::supported_networks`) production builds no
+/// provider for, so every ERC-8004 call there fails, and why each is still
+/// listed. Each one is an open decision, never a served network: configure
+/// the network's provider, or take it out of `supported_networks`.
+const ERC8004_WITHOUT_A_PROVIDER: &[(&str, &str)] = &[(
+    "ethereum-sepolia",
+    "listed by erc8004::supported_networks, but production configures no RPC_URL_ETHEREUM_SEPOLIA: configure it, or drop Sepolia from the ERC-8004 list",
+)];
 
 /// `exactServed` for `network`, from the registry. A served network without an
 /// entry is a red `networks_json` test already; here it is a panic, not a guess.
@@ -110,14 +129,17 @@ fn capabilities() -> Vec<Capability> {
         .filter(|n| crate::upto::types::is_proxy_deployed_on(*n))
         .collect();
     // `escrow_supported_kinds_from`: one `commerce` entry per network of
-    // ESCROW_NETWORKS with an address table. The `escrow` entries (one per
-    // declared operator) are not a capability of their own here: every such
-    // network declares one, and which canonical ones pass the on-chain
-    // self-check is decided at runtime, not in the code.
+    // ESCROW_NETWORKS with an address table, announced by
+    // `FacilitatorLocal::supported` only where the EVM provider that settles
+    // it is built. The `escrow` entries (one per declared operator) are not a
+    // capability of their own here: every such network declares one, and
+    // which canonical ones pass the on-chain self-check is decided at
+    // runtime, not in the code.
     let escrow_x402r: Vec<Network> = ESCROW_NETWORKS
         .iter()
         .copied()
         .filter(|n| OperatorAddresses::for_network(*n).is_some())
+        .filter(|n| exact_served(*n))
         .collect();
     let escrow_near: Vec<Network> = served
         .iter()
@@ -139,8 +161,8 @@ fn capabilities() -> Vec<Capability> {
     vec![
         Capability {
             key: "served",
-            description: "Named by /supported under any scheme in production.",
-            decided_by: "Network::variants() under the production features",
+            description: "Served in production: production builds the network's provider, which /supported announces it through.",
+            decided_by: "Network::variants() under the production features, with exactServed (production builds the provider)",
             networks: served,
         },
         Capability {
@@ -158,7 +180,7 @@ fn capabilities() -> Vec<Capability> {
         Capability {
             key: "escrow_x402r",
             description: "x402r escrow through a PaymentOperator: /supported publishes `commerce` there.",
-            decided_by: "payment_operator::addresses::ESCROW_NETWORKS with OperatorAddresses::for_network",
+            decided_by: "payment_operator::addresses::ESCROW_NETWORKS with OperatorAddresses::for_network, where production builds the EVM provider (exactServed)",
             networks: escrow_x402r,
         },
         Capability {
@@ -230,21 +252,27 @@ pub fn manifest() -> Value {
             .copied()
             .filter(|n| n.is_testnet())
             .collect();
-        caps.insert(
-            capability.key.to_string(),
-            json!({
-                "description": capability.description,
-                "decided_by": capability.decided_by,
-                "count": capability.networks.len(),
-                "mainnets": mainnets.len(),
-                "testnets": testnets.len(),
-                "families": families(&capability.networks),
-                "networks": ids(&capability.networks),
-                "names": capability.networks.iter().map(|n| display_name(*n)).collect::<Vec<_>>(),
-                "mainnet_networks": ids(&mainnets),
-                "testnet_networks": ids(&testnets),
-            }),
-        );
+        let mut row = json!({
+            "description": capability.description,
+            "decided_by": capability.decided_by,
+            "count": capability.networks.len(),
+            "mainnets": mainnets.len(),
+            "testnets": testnets.len(),
+            "families": families(&capability.networks),
+            "networks": ids(&capability.networks),
+            "names": capability.networks.iter().map(|n| display_name(*n)).collect::<Vec<_>>(),
+            "mainnet_networks": ids(&mainnets),
+            "testnet_networks": ids(&testnets),
+        });
+        // The networks it names that are not served, each with its reason:
+        // the only ones a capability may name outside `served`.
+        if capability.key == "erc8004" {
+            row["unserved"] = ERC8004_WITHOUT_A_PROVIDER
+                .iter()
+                .map(|(id, why)| json!({ "id": id, "reason": why }))
+                .collect();
+        }
+        caps.insert(capability.key.to_string(), row);
     }
 
     let payments = capabilities
@@ -253,8 +281,13 @@ pub fn manifest() -> Value {
         .expect("payments is a capability");
     let payment_families = families(&payments.networks);
 
-    let rows: Vec<Value> = served()
-        .into_iter()
+    // One row per network a capability names: the served ones, and the
+    // ERC-8004 networks listed without a provider (ERC8004_WITHOUT_A_PROVIDER),
+    // whose row carries no `served`.
+    let rows: Vec<Value> = Network::variants()
+        .iter()
+        .copied()
+        .filter(|network| capabilities.iter().any(|c| c.networks.contains(network)))
         .map(|network| {
             let has: Vec<&str> = capabilities
                 .iter()
@@ -410,16 +443,43 @@ mod tests {
     }
 
     /// Every capability names served networks only, and the counts are the
-    /// lists' own lengths, so a reader of the counts reads the lists.
+    /// lists' own lengths, so a reader of the counts reads the lists. The one
+    /// exception is named: the ERC-8004 networks in
+    /// [`ERC8004_WITHOUT_A_PROVIDER`], each still unserved, each with its
+    /// reason.
     #[test]
     fn every_capability_is_a_subset_of_the_served_networks_and_counts_itself() {
         let manifest = manifest();
         let served = capability(&manifest, "served");
+        let excepted: BTreeSet<String> = ERC8004_WITHOUT_A_PROVIDER
+            .iter()
+            .map(|(id, why)| {
+                assert!(
+                    !why.trim().is_empty(),
+                    "{id}: an exception without its reason"
+                );
+                assert!(
+                    !served.contains(*id),
+                    "{id} is served now: drop its exception"
+                );
+                assert!(
+                    capability(&manifest, "erc8004").contains(*id),
+                    "{id} is no longer an ERC-8004 network: drop its exception"
+                );
+                id.to_string()
+            })
+            .collect();
         for (key, cap) in manifest["capabilities"].as_object().unwrap() {
             let networks = capability(&manifest, key);
+            let outside: BTreeSet<String> = networks.difference(&served).cloned().collect();
+            let allowed = if key == "erc8004" {
+                excepted.clone()
+            } else {
+                BTreeSet::new()
+            };
             assert!(
-                networks.is_subset(&served),
-                "`{key}` names a network /supported never does"
+                outside.is_subset(&allowed),
+                "`{key}` names {outside:?}, where production builds no provider"
             );
             let count = cap["count"].as_u64().unwrap() as usize;
             let mainnets = cap["mainnets"].as_u64().unwrap() as usize;
@@ -433,9 +493,9 @@ mod tests {
 
     /// The registry's `exactServed: false` is the only thing that keeps a
     /// served network out of payments, and such a network is served for some
-    /// other scheme (Ethereum Sepolia today: escrow and commerce, with no
-    /// `RPC_URL_ETHEREUM_SEPOLIA` in production). A row for a network nothing
-    /// is served on would be a row `/supported` never shows.
+    /// other scheme. Since every scheme is announced only through the
+    /// network's provider, there is none today: a row for a network nothing
+    /// is served on would be a row nothing serves.
     #[test]
     fn a_served_network_without_payments_is_served_for_another_scheme() {
         let manifest = manifest();
@@ -452,6 +512,46 @@ mod tests {
                 "{id} is out of payments only by exactServed"
             );
             assert!(schemes.contains(id), "{id} is served for no scheme at all");
+        }
+    }
+
+    /// Each capability is what `/supported`, as production builds it,
+    /// announces: the networks it names, those with `exact`, `upto` and
+    /// `commerce`, and those with the NEAR `escrow`
+    /// ([`crate::facilitator_local::production_profile`]). The manifest is
+    /// computed from the rules `/supported` follows; this holds the rules to
+    /// the answer, so a count can no longer name a network `/supported`
+    /// does not.
+    #[cfg(all(feature = "solana", feature = "near", feature = "stellar"))]
+    #[tokio::test]
+    async fn every_capability_is_what_production_supported_announces() {
+        let body = crate::facilitator_local::production_profile::production_supported()
+            .await
+            .body;
+        let announced = |scheme: Option<&str>, family: Option<&str>| {
+            body["kinds"]
+                .as_array()
+                .expect("kinds")
+                .iter()
+                .filter(|k| scheme.is_none_or(|s| k["scheme"] == s))
+                .filter_map(|k| crate::network::resolve_network(k["network"].as_str().unwrap()))
+                .filter(|n| family.is_none_or(|f| family_slug(NetworkFamily::from(*n)) == f))
+                .map(v1_id)
+                .collect::<BTreeSet<String>>()
+        };
+        let manifest = manifest();
+        for (key, live) in [
+            ("served", announced(None, None)),
+            ("payments", announced(Some("exact"), None)),
+            ("upto", announced(Some("upto"), None)),
+            ("escrow_x402r", announced(Some("commerce"), None)),
+            ("escrow_near", announced(Some("escrow"), Some("near"))),
+        ] {
+            assert_eq!(
+                capability(&manifest, key),
+                live,
+                "`{key}` in {MANIFEST_PATH} is not what /supported announces in production"
+            );
         }
     }
 

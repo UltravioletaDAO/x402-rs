@@ -18,6 +18,18 @@
       "network": "eip155:333",
       "reason": "HyperEVM testnet was published under a wrong chain id; its eth_chainId is 998, and the network is published as eip155:998. 333 is registered to another chain",
       "pr": "#98 (2.39.1)"
+    },
+    {
+      "scheme": "escrow",
+      "network": "eip155:11155111",
+      "reason": "Ethereum Sepolia: x402r contracts deployed, but production builds no EVM provider there (no RPC_URL_ETHEREUM_SEPOLIA), so nothing could settle an escrow payment. Escrow is announced only where a provider settles it; it returns when Sepolia gets one",
+      "pr": "#166 (2.60.3)"
+    },
+    {
+      "scheme": "commerce",
+      "network": "eip155:11155111",
+      "reason": "Ethereum Sepolia, as escrow: announced only where an EVM provider settles it, and production builds none there",
+      "pr": "#166 (2.60.3)"
     }
   ]
 }

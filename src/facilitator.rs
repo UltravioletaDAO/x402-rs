@@ -105,18 +105,24 @@ pub trait Facilitator {
     /// other sender, so it is the address settle broadcasts from and
     /// `crate::upto::permit2` requires the witness to name: the EVM provider's
     /// pinned signer. `None` for every provider that does not settle `upto`.
+    /// The x402r escrow sends every call from the same signer, so
+    /// `FacilitatorLocal::supported` announces escrow and commerce only on a
+    /// network whose provider names one.
     fn upto_settling_address(&self) -> Option<alloy::primitives::Address> {
         None
     }
 
-    /// The addresses this facilitator signs and sends its settlements from,
+    /// The accounts this facilitator signs or pays for its settlements with,
     /// per network, as each chain spells them: what `/supported` publishes as
-    /// `signers`. Every one is the address of a key the provider was built
-    /// with, never an address configured on its own, so a rotated key is
-    /// announced the moment it signs and a retired one the moment it stops. A
-    /// provider that rotates through several keys lists all of them: a settle
-    /// lands on any. A provider that holds no key (XRPL in relay mode) lists
-    /// nothing.
+    /// `signers`. EVM, Solana, Fogo, Stellar, Algorand and Sui name the
+    /// address of a key the provider was built with, so a rotated key is
+    /// announced the moment it signs and a retired one the moment it stops;
+    /// an EVM provider that rotates through several keys lists all of them,
+    /// since a settle lands on any. NEAR and Hedera name an account the
+    /// provider is configured with and signs for with its key (NEAR's relayer;
+    /// Hedera's fee payer, checked against its key when the provider starts).
+    /// A Sui settle whose sender pays its own gas carries no signature of
+    /// ours. XRPL lists nothing: it only relays what the payer signed.
     fn settle_signers(&self) -> Vec<(Network, Vec<String>)> {
         Vec::new()
     }

@@ -3,6 +3,8 @@
 pub mod codec;
 mod config;
 #[cfg(test)]
+pub(crate) use config::admissions_enabled;
+#[cfg(test)]
 pub(crate) use config::DEFAULT_MAX_TRANSACTION_FEE_TINYBARS;
 pub mod id;
 mod mirror;
@@ -585,6 +587,14 @@ impl HederaProvider {
                 "[OK] hedera_health_recovered: the ledger answers again"
             );
         });
+    }
+
+    /// The same provider with new admissions on or off, as
+    /// `HEDERA_ADMISSIONS_ENABLED_*` sets them.
+    #[cfg(test)]
+    pub(crate) fn with_admissions(mut self, admissions: bool) -> Self {
+        self.config.admissions = admissions;
+        self
     }
 
     /// A provider on `mirror` and `nodes` with a settlement table that always

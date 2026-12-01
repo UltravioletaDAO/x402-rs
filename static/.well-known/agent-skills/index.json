@@ -5,7 +5,7 @@
       "type": "skill-md",
       "description": "Verify and settle x402 payments through the Ultravioleta DAO facilitator: the verify/settle contract, how to read /supported, the exact/upto/escrow/commerce schemes, the per-chain EIP-712 domain-name trap, which failures mean retry, and the MCP server at POST /mcp that exposes the same four calls as tools.",
       "url": "https://facilitator.ultravioletadao.xyz/skill.md",
-      "digest": "sha256:9603e3450ee5e8b7aa0ce7d04da6f2333971db917c9bdcce149b85f7068eb8ac"
+      "digest": "sha256:64d9a9d15aecbeb6bb950181cf85b660078b551abd09f2803e7dc9ccb3a9a32b"
     }
   ]
 }

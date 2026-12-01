@@ -41,7 +41,7 @@ Includes [ERC-8004](https://eips.ethereum.org/EIPS/eip-8004) on-chain reputation
 > python scripts/verify_landing_canonical.py
 > ```
 >
-> The two tables below were last checked against `/supported` on 2026-11-08, HashKey Chain included ([docs/HASHKEY_CHAIN.md](docs/HASHKEY_CHAIN.md)). That day Ethereum Sepolia was listed under `escrow` and `commerce` only, not `exact`.
+> The two tables below were last checked against `/supported` on 2026-11-08, HashKey Chain included ([docs/HASHKEY_CHAIN.md](docs/HASHKEY_CHAIN.md)). That day Ethereum Sepolia was listed under `escrow` and `commerce` only, not `exact`; since 2.60.3 it is not listed at all, because production builds no provider there.
 
 ### Arc (independently enabled)
 
@@ -120,7 +120,6 @@ durable-evidence and other unsupported extensions.
 |---------|----------|--------|
 | Arc Testnet | 5042002 | [faucet.circle.com](https://faucet.circle.com) |
 | Hedera Testnet | `hedera:testnet` (native) | [faucet.circle.com](https://faucet.circle.com) (USDC) |
-| Ethereum Sepolia | 11155111 | [faucet.circle.com](https://faucet.circle.com) |
 | Base Sepolia | 84532 | [faucet.circle.com](https://faucet.circle.com) |
 | Arbitrum Sepolia | 421614 | [faucet.circle.com](https://faucet.circle.com) |
 | Optimism Sepolia | 11155420 | [faucet.circle.com](https://faucet.circle.com) |
@@ -605,9 +604,11 @@ declared operator, with the addresses to use in `extra.escrowAddress`, `extra.op
 | **Arc** | `arc` / `eip155:5042` | canonical commerce-payments v1 | operator announced while it passes the on-chain self-check |
 | **Robinhood Chain** | `robinhood` / `eip155:4663` | canonical commerce-payments v1 | on-chain self-check; USDG only (`400 escrow_token_not_served`) |
 | Base Sepolia | `base-sepolia` / `eip155:84532` | per-chain | testnet |
-| Ethereum Sepolia | `ethereum-sepolia` / `eip155:11155111` | per-chain | testnet; announced, but production configures no RPC for it (no `exact` entry either), so a request there cannot reach the chain |
 
-Every network in this table had an `escrow` entry in `/supported` on 2026-11-08. Arc testnet is declared as well, on the
+Every network in this table had an `escrow` entry in `/supported` on 2026-11-08. Ethereum Sepolia carries the per-chain
+contracts too, but production builds no provider there (no RPC configured), so nothing could settle an escrow payment;
+since 2.60.3 `/supported` announces escrow and commerce only where the provider that settles them exists, and Sepolia
+is not among them. Arc testnet is declared as well, on the
 canonical set, but its operator is announced only once it passes the self-check, and it was not announced that day.
 Robinhood Chain Testnet carries the canonical set but no declared operator, so it has no `escrow` entry. The `commerce`
 entries name the contract set a merchant deploys its own operator against; `POST /settle` relays only to declared

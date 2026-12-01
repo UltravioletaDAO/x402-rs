@@ -37,7 +37,7 @@ Ethereum, Base, Polygon, Optimism, Avalanche, Arbitrum, Celo, HyperEVM, Unichain
 ### EVM Chains (Testnet)
 Base Sepolia, Polygon Amoy, Optimism Sepolia, Avalanche Fuji, Arbitrum Sepolia, Celo Sepolia, HyperEVM Testnet, Unichain Sepolia, SKALE Base Sepolia, Robinhood Chain Testnet, Arc Testnet (`arc-testnet` / `eip155:5042002`, Circle — USDC is the native gas token; served only where `RPC_URL_ARC_TESTNET` is configured, so check `/supported` rather than this list), HashKey Chain Testnet (`hashkey-testnet` / `eip155:133`, USDC with EIP-712 domain `USD Coin` / `2`, not mainnet's name)
 
-Ethereum Sepolia is announced in `/supported` for the x402r `escrow` and `commerce` schemes, but production configures no RPC for it: nothing settles there, and it takes no `exact` payments.
+Ethereum Sepolia is not in `/supported`: production configures no RPC for it, so nothing could settle a payment there under any scheme. Its x402r escrow contracts are deployed, and `/supported` announces them only where the facilitator has the provider that settles them (until 2.60.3 it announced them there anyway).
 
 ### SVM Chains (Solana Virtual Machine)
 - **Solana**: Mainnet (`solana`) and Devnet (`solana-devnet`)
@@ -625,7 +625,7 @@ The `action` field controls the operation:
 | `release` | Send escrowed funds to receiver | EIP-712 lifecycle order by the payer, the operator's declared lifecycle signer, or the operator owner (`payload.lifecycleAuth`) |
 | `refundInEscrow` | Return escrowed funds to payer | EIP-712 lifecycle order by the receiver, the operator's declared lifecycle signer, the operator owner, or the payer once `authorizationExpiry` has passed |
 
-Escrow contracts deployed on 14 networks. See `/supported` for networks with active PaymentOperator deployments.
+Escrow contracts deployed on 13 networks. See `/supported` for networks with active PaymentOperator deployments.
 
 `/settle` relays `authorize`, `release` and `refundInEscrow` only to the PaymentOperators this facilitator declares
 for the network -- each `escrow` entry of `/supported` names one of them. A request whose `paymentInfo.operator`, or
@@ -1089,14 +1089,14 @@ Until 2026-09-03 `escrow`, `commerce` and `upto` appeared **only** under CAIP-2 
 
 `upto` is **not** available on every EVM network that supports `exact`. The proxy address is identical on all chains because it is deployed with CREATE2, but the deployment still has to be replayed per chain, and on Avalanche, Celo, Scroll, Unichain, Optimism Sepolia and HashKey Chain (mainnet and testnet) it never was — the address has no code there. Query `/supported` rather than assuming: it now lists `upto` only where settlement can actually succeed.
 
-**Escrow networks (14):** `base`, `ethereum`, `polygon`, `arbitrum`, `celo`, `monad`, `avalanche`, `optimism`, `skale-base`, `arc`, `robinhood`, `base-sepolia`, `ethereum-sepolia`, `arc-testnet`.
+**Escrow networks (13):** `base-sepolia`, `base`, `ethereum`, `polygon`, `arbitrum`, `celo`, `monad`, `avalanche`, `optimism`, `skale-base`, `arc`, `arc-testnet`, `robinhood`.
 Each lists `commerce`, and `escrow` once per PaymentOperator the facilitator declares for it; on `arc`, `arc-testnet` and `robinhood` an operator is listed only once it has passed its on-chain self-check.
 
 **NEAR escrow:** `near` / `near-testnet` list an `escrow` kind only while `ENABLE_NEAR_ESCROW` is on and a contract is configured for the network; they are not PaymentOperator networks. Its `extra.nearEscrow` is plural -- `{contracts, operatorIds, minGasTgas, maxGasTgas, senderPerHour}`, every contract and operator accepted -- while a 402 names one of each in its own `extra.nearEscrow` (see `POST /settle`). `POST /accepts` never merges the plural one into a requirement.
 
 **Extensions:** the `extensions` array lists what this deployment actually serves — `bazaar`, and `durable-evidence` **only when DX402 is serviceable** (enabled *and* its store and index are configured), so no client builds against `/dx402/*` routes that would 404.
 
-**Signers:** `signers` maps each network, by its CAIP-2 id, to the addresses the facilitator sends from there: on every EVM network the address of each key it signs and settles with (the mainnet key on mainnets, the testnet key on testnets; EIP-55 checksummed, derived from the key at runtime), and on native Hedera the fee payer account. Use it to attribute a settlement to this facilitator; it is never a `payTo`.
+**Signers:** `signers` maps each network, by its CAIP-2 id, to the accounts the facilitator signs or pays for its settlements with there. On EVM networks, every key it rotates through (the mainnet key on mainnets, the testnet key on testnets; EIP-55 checksummed). On Solana and Fogo, the fee payer; on Stellar and Algorand, the account that signs and pays; on Sui, the gas sponsor (a settle whose sender pays its own gas carries no signature of ours). Those are derived from the keys at runtime, so a rotated key appears as soon as it signs. On NEAR, the relayer account, and on native Hedera, the fee payer account: accounts the facilitator is configured with and signs for with their keys. XRPL lists none: the payer signs and pays for its own transaction, and the facilitator only relays it. Use `signers` to attribute a settlement to this facilitator; it is never a `payTo`.
 
 **Response includes both v1 and v2 formats:**
 - v1: `"network": "base"` (string enum)
@@ -4523,11 +4523,22 @@ mod tests {
     /// The escrow network list under `GET /supported` is the one the code
     /// serves. It read "9 total" while 11 were served, and named neither
     /// Optimism nor SKALE Base; derived from `ESCROW_NETWORKS`, so a network
-    /// added there without touching the prose fails here. And the description
-    /// may not deny escrow on Arc again.
+    /// added there without touching the prose fails here -- where production
+    /// builds the provider that settles it (`exactServed`), which is where
+    /// `/supported` announces it. And the description may not deny escrow on
+    /// Arc again.
     #[test]
     fn the_escrow_prose_names_every_escrow_network() {
-        use crate::payment_operator::addresses::ESCROW_NETWORKS;
+        let catalog = crate::networks_json::CATALOG
+            .as_ref()
+            .expect("config/supported_tokens.json parses");
+        let escrow_networks: Vec<crate::network::Network> =
+            crate::payment_operator::addresses::ESCROW_NETWORKS
+                .iter()
+                .copied()
+                .filter(|n| catalog.network(*n).is_some_and(|meta| meta.exact_served))
+                .collect();
+        let escrow_networks = escrow_networks.as_slice();
         let spec = ApiDoc::openapi();
         let supported = spec.paths.paths["/supported"]
             .get
@@ -4541,10 +4552,10 @@ mod tests {
             .find(|l| l.starts_with("**Escrow networks ("))
             .expect("the /supported description lists the escrow networks");
         assert!(
-            line.starts_with(&format!("**Escrow networks ({}):**", ESCROW_NETWORKS.len())),
+            line.starts_with(&format!("**Escrow networks ({}):**", escrow_networks.len())),
             "{line}"
         );
-        for network in ESCROW_NETWORKS {
+        for network in escrow_networks {
             assert!(
                 line.contains(&format!("`{network}`")),
                 "`{network}` serves escrow but the /supported prose does not name it"
@@ -4552,7 +4563,7 @@ mod tests {
         }
         assert_eq!(
             line.matches('`').count(),
-            2 * ESCROW_NETWORKS.len(),
+            2 * escrow_networks.len(),
             "{line}"
         );
 

@@ -17,9 +17,9 @@
 //!
 //! The facilitator wallet (derived from the seed) is OPTIONAL for this relay
 //! flow: the client pays its own fee and signs its own transaction, so the
-//! facilitator never signs anything. The wallet is still derived when a seed
-//! is configured so that `/supported` can advertise a `feePayer` address and
-//! so the provider has a stable signer identity, mirroring the other families.
+//! facilitator never signs anything. A configured seed only gives the
+//! provider a stable identity in its logs; `/supported` names it neither as
+//! a `feePayer` nor among the `signers`, because it neither pays nor signs.
 //!
 //! NOTE: This provider decodes transactions to a raw `serde_json::Value`
 //! (PascalCase fields) rather than the crate's typed `Payment` model. The
@@ -1452,7 +1452,8 @@ impl Facilitator for XrplProvider {
             network_aliases: None,
             extra: Some(SupportedPaymentKindExtra {
                 near_escrow: None,
-                fee_payer: self.facilitator_address(),
+                // The payer pays its own fee: there is no fee payer to name.
+                fee_payer: None,
                 tokens: Some(tokens),
                 escrow: None,
                 facilitator_address: None,

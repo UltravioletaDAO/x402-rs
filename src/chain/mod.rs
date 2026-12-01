@@ -298,16 +298,15 @@ impl Facilitator for NetworkProvider {
                 .iter()
                 .map(|address| address.to_checksum(None))
                 .collect(),
-            // Relay mode holds no key: the payer's own signed transaction is
-            // what goes on chain, and the facilitator only submits it.
+            // Nothing: the XRPL provider only relays. The payer signs the
+            // Payment and pays its fee, and the facilitator submits it. A
+            // configured seed derives an address, but nothing is ever signed
+            // with it, so naming it would attribute settles to an account
+            // that took no part in them.
             #[cfg(feature = "xrpl")]
-            NetworkProvider::Xrpl(provider) => provider
-                .facilitator_address()
-                .map(|address| address.to_string())
-                .into_iter()
-                .collect(),
+            NetworkProvider::Xrpl(_) => Vec::new(),
             // The fee payer (SVM), relayer (NEAR), fee-paying account (Stellar,
-            // Algorand, Hedera) or gas owner (Sui) that signs each settle.
+            // Algorand, Hedera) or gas sponsor (Sui) that signs each settle.
             other => vec![other.signer_address().to_string()],
         };
         if signers.is_empty() {

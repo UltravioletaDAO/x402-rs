@@ -97,7 +97,10 @@ class TheTreeAndTheManifest(unittest.TestCase):
             self.assertEqual(cap["count"], len(cap["networks"]), k)
             self.assertEqual(cap["mainnets"] + cap["testnets"], cap["count"], k)
             self.assertEqual(cap["mainnets"], len(cap["mainnet_networks"]), k)
-            self.assertTrue(set(cap["networks"]) <= served, k)
+            # A network outside `served` only as a named exception, with its reason.
+            unserved = {u["id"] for u in cap.get("unserved", []) if u.get("reason")}
+            self.assertTrue(set(cap["networks"]) - served <= unserved, k)
+            self.assertFalse(unserved & served, k)
         self.assertEqual(MANIFEST.data["families"]["count"], len(MANIFEST.families))
 
     def test_every_living_doc_claude_md_lists_is_covered(self):

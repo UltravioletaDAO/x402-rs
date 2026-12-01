@@ -1,0 +1,17 @@
+{
+  "rule": "The value the production facilitator container receives for each variable the /supported profile reads (src/facilitator_local/production_profile.rs), or null when it receives none. terraform/environments/production/tests/production_task_environment.tftest.hcl holds it to the environment Terraform evaluates for the facilitator's container: a change of one of these in the Terraform fails that test until this file says the same.",
+  "environment": {
+    "ENABLE_NEAR_ESCROW": "true",
+    "ENABLE_PAYMENT_OPERATOR": "true",
+    "ENABLE_UPTO": "true",
+    "ENABLE_ZAMA": "false",
+    "HEDERA_ADMISSIONS_ENABLED_MAINNET": null,
+    "HEDERA_ADMISSIONS_ENABLED_TESTNET": null,
+    "NEAR_ESCROW_CONTRACTS_MAINNET": "v1.arras-escrow.near,v2.arras-escrow.near",
+    "NEAR_ESCROW_CONTRACTS_TESTNET": "arras-v1b-1101.testnet",
+    "NEAR_ESCROW_MAX_GAS_TGAS": null,
+    "NEAR_ESCROW_MIN_GAS_TGAS": null,
+    "NEAR_ESCROW_OPERATOR_IDS": "em",
+    "NEAR_ESCROW_SENDER_PER_HOUR": null
+  }
+}

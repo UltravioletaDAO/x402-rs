@@ -87,7 +87,7 @@ fn served() -> Vec<Network> {
 /// the network's provider, or take it out of `supported_networks`.
 const ERC8004_WITHOUT_A_PROVIDER: &[(&str, &str)] = &[(
     "ethereum-sepolia",
-    "listed by erc8004::supported_networks, but production configures no RPC_URL_ETHEREUM_SEPOLIA:      configure it, or drop Sepolia from the ERC-8004 list",
+    "listed by erc8004::supported_networks, but production configures no RPC_URL_ETHEREUM_SEPOLIA: configure it, or drop Sepolia from the ERC-8004 list",
 )];
 
 /// `exactServed` for `network`, from the registry. A served network without an
@@ -454,8 +454,18 @@ mod tests {
         let excepted: BTreeSet<String> = ERC8004_WITHOUT_A_PROVIDER
             .iter()
             .map(|(id, why)| {
-                assert!(!why.trim().is_empty(), "{id}: an exception without its reason");
-                assert!(!served.contains(*id), "{id} is served now: drop its exception");
+                assert!(
+                    !why.trim().is_empty(),
+                    "{id}: an exception without its reason"
+                );
+                assert!(
+                    !served.contains(*id),
+                    "{id} is served now: drop its exception"
+                );
+                assert!(
+                    capability(&manifest, "erc8004").contains(*id),
+                    "{id} is no longer an ERC-8004 network: drop its exception"
+                );
                 id.to_string()
             })
             .collect();

@@ -575,7 +575,7 @@
       "unserved": [
         {
           "id": "ethereum-sepolia",
-          "reason": "listed by erc8004::supported_networks, but production configures no RPC_URL_ETHEREUM_SEPOLIA:      configure it, or drop Sepolia from the ERC-8004 list"
+          "reason": "listed by erc8004::supported_networks, but production configures no RPC_URL_ETHEREUM_SEPOLIA: configure it, or drop Sepolia from the ERC-8004 list"
         }
       ]
     },

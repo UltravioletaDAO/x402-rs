@@ -3,7 +3,7 @@
 pub mod codec;
 mod config;
 #[cfg(test)]
-pub(crate) use config::admissions_enabled;
+pub(crate) use config::{admissions_enabled, admissions_variable};
 #[cfg(test)]
 pub(crate) use config::DEFAULT_MAX_TRANSACTION_FEE_TINYBARS;
 pub mod id;

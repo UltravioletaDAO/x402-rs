@@ -5,16 +5,20 @@
 # interpolated name, a conditional, a local nothing uses), Terraform evaluates it before the
 # comparison. Against a mocked AWS.
 #
-# What this covers, and nothing more:
-#   - the task definition's evaluated environment for those variables, exactly the fixture,
-#     never a secret, never in another container;
-#   - no environmentFiles on the facilitator container;
-#   - its entryPoint and command naming none of those variables;
-#   - the Dockerfile naming none of them, and mentioning no .env.
-# The container keys are matched whatever their capitalization (EntryPoint, EnvironmentFiles).
-# Out of scope: a wrapper or entry script that sets them (a shell loop, a script in the image), an
-# ARG interpolated into an ENV, a .env baked into the image by another route. The probe that
-# compares the live /supported with its previous answer after each deploy sees what those change.
+# What this covers:
+#   - the task definition's evaluated environment for those variables: exactly the fixture, never a
+#     secret, never in another container;
+#   - the facilitator container's keys: exactly the list of
+#     tests/fixtures/production-facilitator-container.json, spelled exactly. The AWS provider reads
+#     a container definition the way Go's encoding/json does, matching keys by Unicode case folding
+#     (a key spelled with a long s, U+017F, is read as its plain-s twin), so any other spelling of
+#     any key fails here. That list has no entryPoint, command or environmentFiles;
+#   - the Dockerfile, read with its continued lines joined as Docker reads them: no escape
+#     directive; one ENTRYPOINT or CMD, and it is ENTRYPOINT ["x402-rs"]; no name built from a
+#     variable (no "$" right after a name character); none of those variables named; no .env.
+# Not covered: what a base image sets (its own ENV, an ONBUILD), and a file other than .env the
+# binary might read at run time. After each rollout, the deploy job compares the live /supported
+# with tests/fixtures/supported-baseline.json and warns about every key it no longer announces.
 #
 # No credentials and no state: in terraform/environments/production,
 #   terraform init -backend=false && terraform test
@@ -91,25 +95,22 @@ run "the_profile_variables_are_what_the_facilitator_receives" {
     error_message = "A variable of tests/fixtures/production-task-environment.json is a secret, or is set in another container: the profile reads plain values of the facilitator's container only."
   }
 
-  # No environment file, no entry point or command naming one of them (keys matched whatever their
-  # capitalization: the provider takes EntryPoint as entryPoint), and a Dockerfile that names none
-  # and mentions no .env.
+  # No other way in, by exact lists rather than by names: the container's keys are exactly the
+  # fixture's (so no entryPoint, command or environmentFiles, in any spelling), and the Dockerfile,
+  # read with its continued lines joined, starts the binary itself and names none of the variables.
   assert {
     condition = (
-      alltrue([
-        for k, v in jsondecode(aws_ecs_task_definition.facilitator.container_definitions)[0] :
-        contains(["null", "[]"], jsonencode(v)) if lower(k) == "environmentfiles"
-      ]) &&
+      toset(keys(jsondecode(aws_ecs_task_definition.facilitator.container_definitions)[0])) == toset(jsondecode(file("${path.module}/../../../tests/fixtures/production-facilitator-container.json")).keys) &&
+      length(regexall("(?im)^#\\s*escape\\s*=", file("${path.module}/../../../Dockerfile"))) == 0 &&
+      length(regexall("(?im)^\\s*(ENTRYPOINT|CMD)\\b", replace(replace(file("${path.module}/../../../Dockerfile"), "\\\r\n", ""), "\\\n", ""))) == 1 &&
+      strcontains(file("${path.module}/../../../Dockerfile"), "ENTRYPOINT [\"x402-rs\"]") &&
+      length(regexall("[A-Za-z0-9_]\\$", file("${path.module}/../../../Dockerfile"))) == 0 &&
       alltrue([
         for name in keys(jsondecode(file("${path.module}/../../../tests/fixtures/production-task-environment.json")).environment) :
-        !strcontains(jsonencode([
-          for k, v in jsondecode(aws_ecs_task_definition.facilitator.container_definitions)[0] :
-          v if contains(["entrypoint", "command"], lower(k))
-        ]), name) &&
-        !strcontains(file("${path.module}/../../../Dockerfile"), name)
+        !strcontains(replace(replace(file("${path.module}/../../../Dockerfile"), "\\\r\n", ""), "\\\n", ""), name)
       ]) &&
       !strcontains(lower(file("${path.module}/../../../Dockerfile")), ".env")
     )
-    error_message = "The facilitator container has an environmentFiles entry, or its entryPoint or command names a variable of tests/fixtures/production-task-environment.json, or the Dockerfile names one or mentions a .env."
+    error_message = "The facilitator could receive a variable of tests/fixtures/production-task-environment.json another way: its container carries a key outside tests/fixtures/production-facilitator-container.json (entryPoint, command, environmentFiles, or a key spelled another way), or the Dockerfile declares an escape character, starts something other than x402-rs, builds a name from a variable, names one of the variables, or mentions a .env."
   }
 }

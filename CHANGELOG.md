@@ -1,5 +1,33 @@
 # Changelog
 
+## [2.60.4] - 2026-12-03
+
+### Deploy
+
+- After the rollout, the deploy job compares the live `/supported` with
+  `tests/fixtures/supported-baseline.json` minus
+  `tests/fixtures/supported-retired.json`, and warns about every key it no
+  longer announces (`scripts/supported_vs_baseline.py`). It never fails the
+  job: the build's own tests are the gate, and this reads what production
+  answers, which a change outside the build could still alter.
+
+### Tests
+
+- The facilitator container must carry exactly the keys of
+  `tests/fixtures/production-facilitator-container.json`, spelled exactly,
+  in the secrets test (`ssm_reader.tftest.hcl`) and in the task-environment
+  test. The AWS provider matches a container definition's keys by Unicode
+  case folding, so a `secrets` or `environmentFiles` key spelled with a long
+  s (U+017F) was read by the provider and by none of the assertions; with the
+  list, it fails them, and so does any `entryPoint`, `command` or
+  `environmentFiles`.
+- The task-environment test reads the Dockerfile as Docker does, with its
+  continued lines joined: no escape directive, one `ENTRYPOINT` or `CMD` and
+  it is `ENTRYPOINT ["x402-rs"]`, no variable name built from an `ARG`, none
+  of the variables `/supported` reads, no `.env`.
+- `HEDERA_ADMISSIONS_ENABLED_MAINNET` / `_TESTNET` is spelled in one place
+  (`chain::hedera::config::admissions_variable`).
+
 ## [2.60.3] - 2026-12-01
 
 ### /supported

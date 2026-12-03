@@ -531,6 +531,36 @@ impl ReplayGuard {
             }
         }
     }
+
+    /// Hand `nonce` back: the order that consumed it sent nothing, so the
+    /// same order may be submitted again (the retry of a request that failed
+    /// before its transaction left) instead of answering `replayed`.
+    pub fn release(&self, nonce: B256) {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&nonce);
+    }
+}
+
+/// Hand back the nonce an order consumed in the process guard: nothing was
+/// sent for it (see [`ReplayGuard::release`]).
+pub fn release_nonce(nonce: B256) {
+    replay_guard().release(nonce);
+}
+
+/// The nonce `verdict` consumed in the replay guard, if any: [`pre_evaluate`]
+/// consumes it once the deadline and the signature hold, before it resolves
+/// the role.
+fn consumed_nonce(verdict: &Verdict, lifecycle: &EscrowLifecyclePayload) -> Option<B256> {
+    match verdict {
+        Verdict::Ok { .. }
+        | Verdict::UnauthorizedRole { .. }
+        | Verdict::OwnerUnverifiable { .. } => {
+            lifecycle.lifecycle_auth.as_ref().map(|auth| auth.nonce)
+        }
+        _ => None,
+    }
 }
 
 fn replay_guard() -> &'static ReplayGuard {
@@ -600,18 +630,47 @@ fn unix_now() -> u64 {
 // The gate
 // ============================================================================
 
+/// The mode an order runs under: the global `ESCROW_LIFECYCLE_AUTH`, raised
+/// to `enforce` for an operator the table enforces
+/// (`OperatorAddresses::lifecycle_enforced`) while the global mode is `log`.
+/// `off` stays off for every operator: it is the emergency switch, and
+/// turning it on is an incident.
+pub fn effective_mode(global: Mode, enforced: bool) -> Mode {
+    match (global, enforced) {
+        (Mode::Log, true) => Mode::Enforce,
+        (mode, _) => mode,
+    }
+}
+
 /// Check the order on a `release` / `refundInEscrow` request under the
-/// configured mode. Returns before touching anything when the mode is `off`.
-/// `abi` is the operator generation the request resolved to; it decides which
-/// getter names the operator owner.
+/// configured mode, raised for an operator the table enforces
+/// ([`effective_mode`]). Returns before touching anything when that mode is
+/// `off`. `abi` is the operator generation the request resolved to; it decides
+/// which getter names the operator owner.
+///
+/// On a go, returns the nonce the order consumed, if any: the caller hands it
+/// back ([`release_nonce`]) when it then sends nothing, so the same order can
+/// be retried. A no-go sends nothing; its nonce is handed back here only when
+/// the refusal tells the caller to retry (`owner_unverifiable`).
 pub async fn gate(
     action: LifecycleAction,
     lifecycle: &EscrowLifecyclePayload,
     network: Network,
     provider: &EvmProvider,
     abi: OperatorAbi,
-) -> Result<(), OperatorError> {
-    gate_with_mode(mode(), action, lifecycle, network, provider, abi).await
+) -> Result<Option<B256>, OperatorError> {
+    gate_with(
+        mode(),
+        OperatorAddresses::for_network,
+        replay_guard(),
+        unix_now(),
+        action,
+        lifecycle,
+        network,
+        provider,
+        abi,
+    )
+    .await
 }
 
 /// [`gate`] under an explicit mode, so the chain half can be tested without
@@ -623,20 +682,44 @@ pub(super) async fn gate_with_mode(
     network: Network,
     provider: &EvmProvider,
     abi: OperatorAbi,
-) -> Result<(), OperatorError> {
-    if mode == Mode::Off {
-        return Ok(());
-    }
-    let payment_info = ContractPaymentInfo::from_lifecycle_payload(lifecycle);
-    let verdict = evaluate(
+) -> Result<Option<B256>, OperatorError> {
+    gate_with(
+        mode,
+        OperatorAddresses::for_network,
+        replay_guard(),
+        unix_now(),
         action,
         lifecycle,
         network,
         provider,
         abi,
-        OperatorAddresses::for_network,
-        unix_now(),
-        replay_guard(),
+    )
+    .await
+}
+
+/// [`gate`] with the global mode, the operator table, the replay guard and
+/// the clock given: what the tests hold to the enforce matrix.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn gate_with(
+    global: Mode,
+    table: impl Fn(Network) -> Option<OperatorAddresses>,
+    replay: &ReplayGuard,
+    now: u64,
+    action: LifecycleAction,
+    lifecycle: &EscrowLifecyclePayload,
+    network: Network,
+    provider: &EvmProvider,
+    abi: OperatorAbi,
+) -> Result<Option<B256>, OperatorError> {
+    let payment_info = ContractPaymentInfo::from_lifecycle_payload(lifecycle);
+    let enforced =
+        table(network).is_some_and(|addrs| addrs.lifecycle_enforced_for(payment_info.operator));
+    let mode = effective_mode(global, enforced);
+    if mode == Mode::Off {
+        return Ok(None);
+    }
+    let verdict = evaluate(
+        action, lifecycle, network, provider, abi, &table, now, replay,
     )
     .await?;
     let signer = match &verdict {
@@ -650,6 +733,8 @@ pub(super) async fn gate_with_mode(
             action = action.as_str(),
             network = %network,
             mode = mode.as_str(),
+            global_mode = global.as_str(),
+            operator_enforced = enforced,
             verdict = verdict.category(),
             role = role.as_str(),
             signer = ?signer,
@@ -663,6 +748,8 @@ pub(super) async fn gate_with_mode(
             action = action.as_str(),
             network = %network,
             mode = mode.as_str(),
+            global_mode = global.as_str(),
+            operator_enforced = enforced,
             verdict = verdict.category(),
             signer = ?signer,
             operator = ?payment_info.operator,
@@ -672,7 +759,19 @@ pub(super) async fn gate_with_mode(
             "escrow lifecycle order NOT authorized"
         );
     }
-    decide(mode, &verdict)
+    let consumed = consumed_nonce(&verdict, lifecycle);
+    match decide(mode, &verdict) {
+        Ok(()) => Ok(consumed),
+        Err(refusal) => {
+            // A refusal the caller is told to retry (the owner could not be
+            // read) must not leave its nonce spent: the retry would answer
+            // `replayed`. Any other refusal keeps it, as before.
+            if let (Verdict::OwnerUnverifiable { .. }, Some(nonce)) = (&verdict, consumed) {
+                replay.release(nonce);
+            }
+            Err(refusal)
+        }
+    }
 }
 
 /// The verdict on one order: the chain-free half ([`pre_evaluate`], with the
@@ -1398,7 +1497,7 @@ mod tests {
     #[test]
     fn the_shared_vector_keys_digests_and_signatures_match_this_implementation() {
         let v = lifecycle_vector::vector();
-        assert_eq!(v.vector_version, 1);
+        assert_eq!(v.vector_version, 2);
         assert_eq!(v.max_deadline_secs, DEFAULT_MAX_DEADLINE_SECS);
         assert_eq!(
             v.announcement.lifecycle_signers_version,
@@ -1637,8 +1736,8 @@ mod tests {
                 .clear()
         };
         forget_owners();
-        let category = |decision: Result<(), OperatorError>| match decision {
-            Ok(()) => None,
+        let category = |decision: Result<Option<B256>, OperatorError>| match decision {
+            Ok(_) => None,
             Err(OperatorError::LifecycleAuthRejected { category, .. }) => Some(category),
             Err(other) => panic!("not a decision of the gate: {other:?}"),
         };
@@ -1816,6 +1915,202 @@ mod tests {
                 role: Role::DeclaredSigner
             }),
             format!("signed by {} as declared_signer", payer.address())
+        );
+    }
+
+    // ---- per-operator enforcement and the nonce of an order that sent nothing
+
+    fn mode_named(name: &str) -> Mode {
+        match name {
+            "off" => Mode::Off,
+            "log" => Mode::Log,
+            "enforce" => Mode::Enforce,
+            other => panic!("mode {other}"),
+        }
+    }
+
+    /// `log` is raised to `enforce` for an operator the table enforces, and
+    /// for no other; `enforce` holds for every operator; `off` for none.
+    #[test]
+    fn effective_mode_raises_log_for_an_enforced_operator_only() {
+        assert_eq!(effective_mode(Mode::Log, true), Mode::Enforce);
+        assert_eq!(effective_mode(Mode::Log, false), Mode::Log);
+        assert_eq!(effective_mode(Mode::Enforce, true), Mode::Enforce);
+        assert_eq!(effective_mode(Mode::Enforce, false), Mode::Enforce);
+        assert_eq!(effective_mode(Mode::Off, true), Mode::Off);
+        assert_eq!(effective_mode(Mode::Off, false), Mode::Off);
+    }
+
+    /// A node for case `c`'s network, its operator owner answering or not as
+    /// the case says, and the operator generation of the network.
+    async fn node_for_case(
+        v: &crate::payment_operator::lifecycle_vector::Vector,
+        c: &crate::payment_operator::lifecycle_vector::Case,
+    ) -> (
+        crate::payment_operator::test_rpc::MockNode,
+        EvmProvider,
+        OperatorAbi,
+    ) {
+        use crate::payment_operator::addresses::is_canonical_v1_network;
+        use crate::payment_operator::test_rpc::{self, CallAnswer, MockNode};
+        let network = c.network();
+        let (abi, selector) = if is_canonical_v1_network(network) {
+            (
+                OperatorAbi::V3,
+                OperatorV3Contract::FEE_RECEIVERCall::SELECTOR,
+            )
+        } else {
+            (
+                OperatorAbi::Legacy,
+                OperatorContract::FEE_RECIPIENTCall::SELECTOR,
+            )
+        };
+        owner_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let node = MockNode::start(network).await;
+        let provider = test_rpc::provider(network, &node, true).await;
+        match c.owner_rpc.as_str() {
+            "up" => node.on_call(
+                c.payment_info.operator,
+                selector,
+                CallAnswer::Return(alloy::sol_types::SolValue::abi_encode(
+                    &v.key("owner").address,
+                )),
+            ),
+            "down" => node.fail_reads(true),
+            other => panic!("{}: ownerRpc {other}", c.id),
+        }
+        (node, provider, abi)
+    }
+
+    /// The enforce matrix of the shared vector through the gate: each order
+    /// (or none) under its global mode, its declared signers and its enforced
+    /// operators, proceeds or is refused with the category the vector states.
+    /// Kills ignoring the column under `log`, applying it to another operator
+    /// or network, and counting a row for an operator the network does not
+    /// declare.
+    #[tokio::test]
+    async fn the_shared_vector_enforce_matrix_through_the_gate() {
+        let v = crate::payment_operator::lifecycle_vector::vector();
+        assert!(!v.enforce.cases.is_empty());
+        for e in &v.enforce.cases {
+            let c = v.case(&e.order);
+            let mut payload = c.payload(&v);
+            if e.without_order {
+                payload.lifecycle_auth = None;
+            }
+            let (node, provider, abi) = node_for_case(&v, c).await;
+            let outcome = gate_with(
+                mode_named(&e.mode),
+                v.table_enforcing(&e.table, &e.enforced),
+                &ReplayGuard::default(),
+                v.now,
+                c.action(),
+                &payload,
+                c.network(),
+                &provider,
+                abi,
+            )
+            .await;
+            match (e.decision.as_str(), outcome) {
+                ("proceed", Ok(_)) => {}
+                ("reject", Err(OperatorError::LifecycleAuthRejected { category, .. })) => {
+                    assert_eq!(Some(category), e.category.as_deref(), "{}", e.id)
+                }
+                (want, got) => panic!("{}: expected {want} {:?}, got {got:?}", e.id, e.category),
+            }
+            assert!(node.sent().is_empty(), "{}: the gate sends nothing", e.id);
+        }
+    }
+
+    /// A nonce handed back can be consumed again; one never handed back
+    /// cannot.
+    #[test]
+    fn a_released_nonce_can_be_consumed_again() {
+        let guard = ReplayGuard::default();
+        assert!(guard.check_and_insert(nonce(7), NOW + 60, NOW));
+        assert!(!guard.check_and_insert(nonce(7), NOW + 60, NOW));
+        guard.release(nonce(7));
+        assert!(guard.check_and_insert(nonce(7), NOW + 60, NOW));
+        assert!(!guard.check_and_insert(nonce(7), NOW + 60, NOW));
+    }
+
+    /// An order the gate refuses after consuming its nonce sends nothing, so
+    /// its nonce goes back: with the owner RPC down an owner-signed order is
+    /// `owner_unverifiable` (retry later) under `enforce`, and the retry,
+    /// with the RPC back, is judged -- not `replayed`.
+    #[tokio::test]
+    async fn a_refused_order_hands_its_nonce_back() {
+        let v = crate::payment_operator::lifecycle_vector::vector();
+        let c = v.case("owner-release");
+        let payload = c.payload(&v);
+        let (node, provider, abi) = node_for_case(&v, c).await;
+        let guard = ReplayGuard::default();
+        node.fail_reads(true);
+        owner_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let first = gate_with(
+            Mode::Enforce,
+            v.table(&c.table),
+            &guard,
+            v.now,
+            c.action(),
+            &payload,
+            c.network(),
+            &provider,
+            abi,
+        )
+        .await;
+        assert!(
+            matches!(
+                first,
+                Err(OperatorError::LifecycleAuthRejected {
+                    category: "owner_unverifiable",
+                    ..
+                })
+            ),
+            "{first:?}"
+        );
+        node.fail_reads(false);
+        let second = gate_with(
+            Mode::Enforce,
+            v.table(&c.table),
+            &guard,
+            v.now,
+            c.action(),
+            &payload,
+            c.network(),
+            &provider,
+            abi,
+        )
+        .await;
+        assert_eq!(second.expect("judged again, not replayed"), Some(c.nonce()));
+        // Accepted, it is consumed: a third submission is a replay.
+        let third = gate_with(
+            Mode::Enforce,
+            v.table(&c.table),
+            &guard,
+            v.now,
+            c.action(),
+            &payload,
+            c.network(),
+            &provider,
+            abi,
+        )
+        .await;
+        assert!(
+            matches!(
+                third,
+                Err(OperatorError::LifecycleAuthRejected {
+                    category: "replayed",
+                    ..
+                })
+            ),
+            "{third:?}"
         );
     }
 }

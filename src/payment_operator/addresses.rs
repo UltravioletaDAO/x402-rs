@@ -423,6 +423,25 @@ pub fn is_supported(network: Network) -> bool {
 /// a new version under a new key, never a silent edit of this one.
 pub const LIFECYCLE_SIGNERS_VERSION: u32 = 1;
 
+/// The version of `/supported`'s `extra.lifecycleEnforced`, published beside
+/// it as `lifecycleEnforcedVersion`. A new meaning gets a new key, never a new
+/// value under this one.
+pub const LIFECYCLE_ENFORCED_VERSION: u32 = 1;
+
+/// The operators each escrow network enforces lifecycle orders for
+/// ([`OperatorAddresses::lifecycle_enforced_set`]), by CAIP-2 id; a network
+/// with none is left out. What `GET /settle` publishes as
+/// `escrowLifecycleEnforced`.
+pub fn lifecycle_enforced_by_network() -> BTreeMap<String, Vec<Address>> {
+    ESCROW_NETWORKS
+        .iter()
+        .filter_map(|&network| {
+            let enforced = OperatorAddresses::for_network(network)?.lifecycle_enforced_set();
+            (!enforced.is_empty()).then(|| (network.to_caip2(), enforced.into_iter().collect()))
+        })
+        .collect()
+}
+
 /// Execution Market's lifecycle signer: one key of Execution Market's own,
 /// which the facilitator never holds, declared for Execution Market's operator
 /// on each network where Execution Market signs its `release` and
@@ -470,6 +489,16 @@ pub struct OperatorAddresses {
     /// rotates or leaves by a pull request to this table and to its test
     /// (`the_declared_lifecycle_signers_are_these`).
     pub lifecycle_signers: Vec<LifecycleSigner>,
+    /// The operators on this network whose `release` and `refundInEscrow`
+    /// need an accepted lifecycle order even while `ESCROW_LIFECYCLE_AUTH` is
+    /// `log` (`lifecycle_auth::effective_mode`). Read only through
+    /// [`Self::lifecycle_enforced_set`]: an operator counts only if it is one of
+    /// `payment_operators` (fail closed, as [`Self::lifecycle_signer_map`]). An
+    /// operator enters or leaves by a pull request to this table and to its
+    /// test (`the_lifecycle_enforced_operators_are_these`), never by
+    /// configuration. An enforced operator without a declared signer is valid:
+    /// its escrows then take only what the parties themselves sign.
+    pub lifecycle_enforced: Vec<Address>,
 }
 
 impl OperatorAddresses {
@@ -499,6 +528,23 @@ impl OperatorAddresses {
         map
     }
 
+    /// The operators this network enforces lifecycle orders for: the rows of
+    /// `lifecycle_enforced` whose operator is one of `payment_operators`. The
+    /// ONE source for both the lifecycle gate and what `/supported` announces
+    /// as `lifecycleEnforced`.
+    pub fn lifecycle_enforced_set(&self) -> BTreeSet<Address> {
+        self.lifecycle_enforced
+            .iter()
+            .copied()
+            .filter(|operator| self.payment_operators.contains(operator))
+            .collect()
+    }
+
+    /// Whether this network enforces lifecycle orders for `operator`.
+    pub fn lifecycle_enforced_for(&self, operator: Address) -> bool {
+        self.lifecycle_enforced_set().contains(&operator)
+    }
+
     /// The declared lifecycle signer of `operator` on this network, if any.
     pub fn lifecycle_signer(&self, operator: Address) -> Option<Address> {
         self.lifecycle_signer_map().get(&operator).copied()
@@ -519,6 +565,7 @@ impl OperatorAddresses {
                 token_collector: base_sepolia::TOKEN_COLLECTOR,
                 protocol_fee_config: base_sepolia::PROTOCOL_FEE_CONFIG,
                 refund_request: base_sepolia::REFUND_REQUEST,
+                lifecycle_enforced: vec![],
                 lifecycle_signers: vec![],
             }),
             Network::EthereumSepolia => Some(Self {
@@ -528,6 +575,7 @@ impl OperatorAddresses {
                 token_collector: ethereum_sepolia::TOKEN_COLLECTOR,
                 protocol_fee_config: ethereum_sepolia::PROTOCOL_FEE_CONFIG,
                 refund_request: ethereum_sepolia::REFUND_REQUEST,
+                lifecycle_enforced: vec![],
                 lifecycle_signers: vec![],
             }),
 
@@ -543,6 +591,7 @@ impl OperatorAddresses {
                 protocol_fee_config: base_mainnet::PROTOCOL_FEE_CONFIG,
                 refund_request: base_mainnet::REFUND_REQUEST,
                 // Execution Market's operator only, not the second one.
+                lifecycle_enforced: vec![],
                 lifecycle_signers: execution_market(address!(
                     "271f9fa7f8907aCf178CCFB470076D9129D8F0Eb"
                 )),
@@ -554,6 +603,7 @@ impl OperatorAddresses {
                 token_collector: ethereum_mainnet::TOKEN_COLLECTOR,
                 protocol_fee_config: ethereum_mainnet::PROTOCOL_FEE_CONFIG,
                 refund_request: ethereum_mainnet::REFUND_REQUEST,
+                lifecycle_enforced: vec![],
                 lifecycle_signers: execution_market(address!(
                     "69B67962ffb7c5C7078ff348a87DF604dfA8001b"
                 )),
@@ -565,6 +615,7 @@ impl OperatorAddresses {
                 token_collector: polygon::TOKEN_COLLECTOR,
                 protocol_fee_config: polygon::PROTOCOL_FEE_CONFIG,
                 refund_request: polygon::REFUND_REQUEST,
+                lifecycle_enforced: vec![],
                 lifecycle_signers: execution_market(address!(
                     "B87F1ECC85f074e50df3DD16A1F40e4e1EC4102e"
                 )),
@@ -576,6 +627,7 @@ impl OperatorAddresses {
                 token_collector: arbitrum::TOKEN_COLLECTOR,
                 protocol_fee_config: arbitrum::PROTOCOL_FEE_CONFIG,
                 refund_request: arbitrum::REFUND_REQUEST,
+                lifecycle_enforced: vec![],
                 lifecycle_signers: execution_market(address!(
                     "C2377a9Db1de2520BD6b2756eD012f4E82F7938e"
                 )),
@@ -587,6 +639,7 @@ impl OperatorAddresses {
                 token_collector: celo::TOKEN_COLLECTOR,
                 protocol_fee_config: celo::PROTOCOL_FEE_CONFIG,
                 refund_request: celo::REFUND_REQUEST,
+                lifecycle_enforced: vec![],
                 lifecycle_signers: execution_market(address!(
                     "C2377a9Db1de2520BD6b2756eD012f4E82F7938e"
                 )),
@@ -598,6 +651,7 @@ impl OperatorAddresses {
                 token_collector: monad::TOKEN_COLLECTOR,
                 protocol_fee_config: monad::PROTOCOL_FEE_CONFIG,
                 refund_request: monad::REFUND_REQUEST,
+                lifecycle_enforced: vec![],
                 lifecycle_signers: execution_market(address!(
                     "9620Dbe2BB549E1d080Dc8e7982623A9e1Df8cC3"
                 )),
@@ -609,6 +663,7 @@ impl OperatorAddresses {
                 token_collector: avalanche::TOKEN_COLLECTOR,
                 protocol_fee_config: avalanche::PROTOCOL_FEE_CONFIG,
                 refund_request: avalanche::REFUND_REQUEST,
+                lifecycle_enforced: vec![],
                 lifecycle_signers: execution_market(address!(
                     "C2377a9Db1de2520BD6b2756eD012f4E82F7938e"
                 )),
@@ -620,6 +675,7 @@ impl OperatorAddresses {
                 token_collector: optimism::TOKEN_COLLECTOR,
                 protocol_fee_config: optimism::PROTOCOL_FEE_CONFIG,
                 refund_request: optimism::REFUND_REQUEST,
+                lifecycle_enforced: vec![],
                 lifecycle_signers: execution_market(address!(
                     "C2377a9Db1de2520BD6b2756eD012f4E82F7938e"
                 )),
@@ -637,6 +693,7 @@ impl OperatorAddresses {
                 token_collector: create3::TOKEN_COLLECTOR,
                 protocol_fee_config: create3::PROTOCOL_FEE_CONFIG,
                 refund_request: create3::FACTORY_REFUND_REQUEST,
+                lifecycle_enforced: vec![],
                 lifecycle_signers: vec![],
             }),
 
@@ -666,6 +723,7 @@ impl OperatorAddresses {
             token_collector: canonical_v1::TOKEN_COLLECTOR,
             protocol_fee_config: canonical_v1::PROTOCOL_FEE_CONFIG,
             refund_request: canonical_v1::FACTORY_REFUND_REQUEST,
+            lifecycle_enforced: vec![],
             lifecycle_signers,
         }
     }
@@ -926,6 +984,52 @@ mod tests {
     /// anywhere else -- not the second operator of Base, SKALE, Robinhood
     /// Chain, Arc testnet nor any testnet. A change to the table is a change to
     /// this test.
+    /// No operator is enforced today: under `ESCROW_LIFECYCLE_AUTH=log` every
+    /// operator still only logs. An operator is enforced by a pull request to
+    /// this table and to this test.
+    #[test]
+    fn the_lifecycle_enforced_operators_are_these() {
+        for &network in Network::variants() {
+            if let Some(addrs) = OperatorAddresses::for_network(network) {
+                assert!(
+                    addrs.lifecycle_enforced.is_empty(),
+                    "{network}: {:?}",
+                    addrs.lifecycle_enforced
+                );
+                assert!(addrs.lifecycle_enforced_set().is_empty(), "{network}");
+            }
+        }
+        assert!(lifecycle_enforced_by_network().is_empty());
+    }
+
+    /// A row enforces only an operator its network declares (fail closed), and
+    /// only on that network.
+    #[test]
+    fn an_enforced_row_counts_only_for_an_operator_of_its_network() {
+        let mut base = OperatorAddresses::for_network(Network::Base).unwrap();
+        let declared = base.payment_operators[0];
+        let other = base.payment_operators[1];
+        let foreign = OperatorAddresses::for_network(Network::Ethereum)
+            .unwrap()
+            .payment_operators[0];
+        base.lifecycle_enforced = vec![declared, foreign];
+        assert!(base.lifecycle_enforced_for(declared));
+        assert!(!base.lifecycle_enforced_for(other));
+        assert!(
+            !base.lifecycle_enforced_for(foreign),
+            "not one of Base's operators"
+        );
+        assert_eq!(
+            base.lifecycle_enforced_set()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![declared]
+        );
+        // The same address on another network is not enforced there.
+        let polygon = OperatorAddresses::for_network(Network::Polygon).unwrap();
+        assert!(!polygon.lifecycle_enforced_for(declared));
+    }
+
     #[test]
     fn the_declared_lifecycle_signers_are_these() {
         let em = EXECUTION_MARKET_LIFECYCLE_SIGNER;
@@ -1008,6 +1112,7 @@ mod tests {
         let a = base.payment_operators[0];
         let b = base.payment_operators[1];
         let with = |rows: Vec<LifecycleSigner>| OperatorAddresses {
+            lifecycle_enforced: vec![],
             lifecycle_signers: rows,
             ..base.clone()
         };
@@ -1042,12 +1147,14 @@ mod tests {
         // nothing about the other.
         let arbitrum = OperatorAddresses::for_network(Network::Arbitrum).unwrap();
         let celo = OperatorAddresses {
+            lifecycle_enforced: vec![],
             lifecycle_signers: vec![],
             ..OperatorAddresses::for_network(Network::Celo).unwrap()
         };
         assert_eq!(arbitrum.payment_operators, celo.payment_operators);
         let shared = arbitrum.payment_operators[0];
         let declared = OperatorAddresses {
+            lifecycle_enforced: vec![],
             lifecycle_signers: vec![row(shared, signer)],
             ..arbitrum
         };

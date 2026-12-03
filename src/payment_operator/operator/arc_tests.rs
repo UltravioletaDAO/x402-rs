@@ -25,7 +25,7 @@ use crate::payment_operator::addresses::{
 use crate::payment_operator::autoverify::{self, Verdict};
 use crate::payment_operator::errors::OperatorError;
 use crate::payment_operator::test_rpc::{self, CallAnswer, MockNode, Providers};
-use crate::payment_operator::types::{ContractPaymentInfo, EscrowExtra};
+use crate::payment_operator::types::{ContractPaymentInfo, EscrowExtra, EscrowLifecyclePayload};
 
 const ONE: u128 = 1_000_000;
 
@@ -1440,4 +1440,145 @@ async fn arc_authorize_waits_for_a_verified_operator() {
     assert_eq!(node.sent().len(), 1);
     assert_eq!(node.sent()[0].to, Some(op));
     autoverify::set_for_test(network, op, None);
+}
+
+// ---------------------------------------------------------------------------
+// A lifecycle order whose execution sent nothing can be retried
+// ---------------------------------------------------------------------------
+
+/// `body` with `payer` as its payer and a lifecycle order `payer` signed for
+/// it with `nonce`, valid for five minutes.
+fn signed_by_payer(
+    mut body: Value,
+    payer: &PrivateKeySigner,
+    network: Network,
+    nonce: B256,
+) -> Value {
+    use crate::payment_operator::lifecycle_auth::{signing_hash, LifecycleAction, LifecycleAuth};
+    body["payload"]["payer"] = json!(payer.address().to_string());
+    let payload: EscrowLifecyclePayload =
+        serde_json::from_value(body["payload"].clone()).expect("a lifecycle payload");
+    let action = match body["action"].as_str() {
+        Some("release") => LifecycleAction::Release,
+        _ => LifecycleAction::RefundInEscrow,
+    };
+    let deadline = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    let digest = signing_hash(
+        action,
+        payload.amount,
+        deadline,
+        nonce,
+        &ContractPaymentInfo::from_lifecycle_payload(&payload),
+        EvmChain::try_from(network).unwrap().chain_id,
+    );
+    let signature = payer.sign_hash_sync(&digest).expect("sign");
+    body["payload"]["lifecycleAuth"] = serde_json::to_value(LifecycleAuth {
+        signer: payer.address(),
+        deadline,
+        nonce,
+        signature: Bytes::copy_from_slice(&signature.as_bytes()),
+    })
+    .unwrap();
+    body
+}
+
+/// Run `run` with `ESCROW_LIFECYCLE_AUTH=enforce`, restoring it after.
+async fn under_enforce<T>(run: impl std::future::Future<Output = T>) -> T {
+    let _flags = test_rpc::ESCROW_FLAGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var("ESCROW_LIFECYCLE_AUTH").ok();
+    std::env::set_var("ESCROW_LIFECYCLE_AUTH", "enforce");
+    let out = run.await;
+    match previous {
+        Some(value) => std::env::set_var("ESCROW_LIFECYCLE_AUTH", value),
+        None => std::env::remove_var("ESCROW_LIFECYCLE_AUTH"),
+    }
+    out
+}
+
+/// A release whose transaction the node refused before it left (its gas
+/// estimate reverted) consumed its order's nonce for nothing: the nonce goes
+/// back, and the same request retried goes out -- once, never `replayed`.
+#[tokio::test]
+async fn a_lifecycle_order_whose_send_was_refused_can_be_retried() {
+    let network = Network::Arc;
+    let (node, providers) = arc(network).await;
+    deployed(&node, network);
+    super::forget_operator_code_for_test(network, operator(network));
+    let payer = PrivateKeySigner::random();
+    let body = signed_by_payer(
+        release(network, ONE),
+        &payer,
+        network,
+        B256::repeat_byte(0x41),
+    );
+    node.revert_next_estimate(OperatorV3Contract::captureCall::SELECTOR);
+    let (first, second) = under_enforce(async {
+        let first = settle(&body, &providers).await;
+        let sent_after_first = node.sent().len();
+        let second = settle(&body, &providers).await;
+        ((first, sent_after_first), second)
+    })
+    .await;
+    let (first, sent_after_first) = first;
+    match &first {
+        Err(OperatorError::ContractCall(message)) => {
+            assert!(message.starts_with("not sent: "), "{message}")
+        }
+        other => panic!("the refused send is a ContractCall marked not sent: {other:?}"),
+    }
+    assert_eq!(sent_after_first, 0, "nothing left on the first attempt");
+    second.expect("the retry is judged again and goes out");
+    assert_eq!(node.sent().len(), 1, "one transaction in all");
+}
+
+/// A release whose transaction may have left (the node took it and its
+/// answer was lost) keeps its order's nonce: the same request again is
+/// `replayed` under `enforce`, and sends nothing more.
+#[tokio::test]
+async fn a_lifecycle_order_whose_send_may_have_left_is_not_retried() {
+    let network = Network::Arc;
+    let (node, providers) = arc(network).await;
+    deployed(&node, network);
+    super::forget_operator_code_for_test(network, operator(network));
+    let payer = PrivateKeySigner::random();
+    let body = signed_by_payer(
+        release(network, ONE),
+        &payer,
+        network,
+        B256::repeat_byte(0x42),
+    );
+    node.lose_send_answers(true);
+    let (first, sent_after_first, second) = under_enforce(async {
+        let first = settle(&body, &providers).await;
+        let sent_after_first = node.sent().len();
+        let second = settle(&body, &providers).await;
+        (first, sent_after_first, second)
+    })
+    .await;
+    assert!(first.is_err(), "{first:?}");
+    if let Err(OperatorError::ContractCall(message)) = &first {
+        assert!(!message.starts_with("not sent: "), "{message}");
+    }
+    assert!(sent_after_first >= 1, "the node took the transaction");
+    assert!(
+        matches!(
+            second,
+            Err(OperatorError::LifecycleAuthRejected {
+                category: "replayed",
+                ..
+            })
+        ),
+        "{second:?}"
+    );
+    assert_eq!(
+        node.sent().len(),
+        sent_after_first,
+        "the retry sent nothing"
+    );
 }

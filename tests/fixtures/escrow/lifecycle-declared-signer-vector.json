@@ -1,6 +1,6 @@
 {
   "vector": "x402-rs escrow lifecycle declared_signer policy",
-  "vectorVersion": 1,
+  "vectorVersion": 2,
   "testOnly": "Every key in this file is derived from a public seed string. They are test keys: never fund one, never declare one in the production table.",
   "generator": "scripts/lifecycle_declared_signer_vector.py (eth_account)",
   "encoding": {
@@ -1361,6 +1361,48 @@
       "signature": "f07526763b9cfc0fda99864f5d93aee5e0faf35e8b3a00eb80438cd9d7f04cee2a0ce8f8f48f9cc4c38488f47ebafc1bb9207392ce42627db0aedc8cde8482ec1b"
     },
     {
+      "id": "payer-refund-before-expiry",
+      "note": "the payer refunds before authorizationExpiry, which only the parties' roles after it, the declared signer and the owner may",
+      "table": "declared",
+      "network": "eip155:8453",
+      "action": "refundInEscrow",
+      "paymentInfo": {
+        "operator": "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb",
+        "payer": "0xd102644a799bfd52a16a149906b0f4b4938230ae",
+        "receiver": "0x04691daff7ba72785d181a4150bd72378d3120fe",
+        "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        "maxAmount": "1000000",
+        "preApprovalExpiry": 1793003600,
+        "authorizationExpiry": 1793007200,
+        "refundExpiry": 1795592000,
+        "minFeeBps": 0,
+        "maxFeeBps": 1300,
+        "feeReceiver": "0xae07ceb6b395bc685a776a0b4c489e8d9ce9a6ad",
+        "salt": "12345"
+      },
+      "amount": "1000000",
+      "deadline": 1793000060,
+      "nonce": "3022d94ffa31f4805603cb2fe5f6463af3aab725a39af1f741d823506ce68b59",
+      "signer": "payer",
+      "claimedSigner": "payer",
+      "signedOver": {
+        "chainId": 8453,
+        "amount": "1000000"
+      },
+      "ownerRpc": "up",
+      "policy": {
+        "step": "needs_owner"
+      },
+      "expected": [
+        {
+          "verdict": "unauthorized_role"
+        }
+      ],
+      "emDelegate": null,
+      "digest": "3a2b2897f06c36ffbe19833a9e0bc1a45c0883622f427ecf90a3c920ba35437b",
+      "signature": "acd8c2af8756e162f839d849a4a277128910ceaeee3de9dabf6b831eebd783ae314b14ac3b60c87eaf62849733e726de9c2b656711c187a179acda977ffea8421c"
+    },
+    {
       "id": "owner-release",
       "note": "the operator owner is still read from the chain",
       "table": "declared",
@@ -1403,5 +1445,316 @@
       "digest": "5438ad2501031393181d77a6ce414ddd3b053e02e2e25c139ade6e1fc8398190",
       "signature": "d748e518f7e589a132d6c7ccd85b91d0c4a4675c77e7703f58b648b43c6cdef278e8944cd84eca2a429a785a0a2f225826a3e99057681b44859195d1840841eb1b"
     }
-  ]
+  ],
+  "enforce": {
+    "rule": "Per-operator enforcement (OperatorAddresses::lifecycle_enforced). An order runs under the global ESCROW_LIFECYCLE_AUTH, raised from log to enforce for an operator its network enforces; off stays off for every operator. Under enforce a verdict other than ok is refused (403, its category) and nothing is sent; under log and off the request goes on",
+    "caseFields": {
+      "order": "the case of `cases` whose order is submitted (its signature, its owner RPC)",
+      "withoutOrder": "true: submitted with no lifecycleAuth at all",
+      "table": "the declared signers in force, a key of `tables`",
+      "enforced": "the enforced operators in force, a key of `enforcedTables`",
+      "mode": "the global ESCROW_LIFECYCLE_AUTH",
+      "decision": "proceed, or reject with the verdict's category"
+    },
+    "announcement": {
+      "where": "GET /supported, every x402r (EVM) kind with scheme \"escrow\": extra.lifecycleEnforced and extra.lifecycleEnforcedVersion",
+      "lifecycleEnforced": "true when the facilitator, as it runs, refuses this kind's operator a release or refundInEscrow without an accepted order",
+      "lifecycleEnforcedVersion": 1
+    },
+    "enforcedTables": {
+      "none": [],
+      "baseA": [
+        {
+          "network": "eip155:8453",
+          "operator": "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb"
+        }
+      ],
+      "foreign": [
+        {
+          "network": "eip155:8453",
+          "operator": "0x69b67962ffb7c5c7078ff348a87df604dfa8001b"
+        }
+      ]
+    },
+    "announcements": {
+      "none": {
+        "off": {
+          "eip155:8453": {
+            "0x030353642b936c9d4213cad7bcb0fb8a1489cbe5": false,
+            "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb": false
+          },
+          "eip155:42161": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:42220": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:5042": {
+            "0x0258472a1410ac3ad720f1bc83f22b3c0af1fd9d": false
+          }
+        },
+        "log": {
+          "eip155:8453": {
+            "0x030353642b936c9d4213cad7bcb0fb8a1489cbe5": false,
+            "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb": false
+          },
+          "eip155:42161": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:42220": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:5042": {
+            "0x0258472a1410ac3ad720f1bc83f22b3c0af1fd9d": false
+          }
+        },
+        "enforce": {
+          "eip155:8453": {
+            "0x030353642b936c9d4213cad7bcb0fb8a1489cbe5": true,
+            "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb": true
+          },
+          "eip155:42161": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": true
+          },
+          "eip155:42220": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": true
+          },
+          "eip155:5042": {
+            "0x0258472a1410ac3ad720f1bc83f22b3c0af1fd9d": true
+          }
+        }
+      },
+      "baseA": {
+        "off": {
+          "eip155:8453": {
+            "0x030353642b936c9d4213cad7bcb0fb8a1489cbe5": false,
+            "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb": false
+          },
+          "eip155:42161": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:42220": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:5042": {
+            "0x0258472a1410ac3ad720f1bc83f22b3c0af1fd9d": false
+          }
+        },
+        "log": {
+          "eip155:8453": {
+            "0x030353642b936c9d4213cad7bcb0fb8a1489cbe5": false,
+            "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb": true
+          },
+          "eip155:42161": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:42220": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:5042": {
+            "0x0258472a1410ac3ad720f1bc83f22b3c0af1fd9d": false
+          }
+        },
+        "enforce": {
+          "eip155:8453": {
+            "0x030353642b936c9d4213cad7bcb0fb8a1489cbe5": true,
+            "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb": true
+          },
+          "eip155:42161": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": true
+          },
+          "eip155:42220": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": true
+          },
+          "eip155:5042": {
+            "0x0258472a1410ac3ad720f1bc83f22b3c0af1fd9d": true
+          }
+        }
+      },
+      "foreign": {
+        "off": {
+          "eip155:8453": {
+            "0x030353642b936c9d4213cad7bcb0fb8a1489cbe5": false,
+            "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb": false
+          },
+          "eip155:42161": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:42220": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:5042": {
+            "0x0258472a1410ac3ad720f1bc83f22b3c0af1fd9d": false
+          }
+        },
+        "log": {
+          "eip155:8453": {
+            "0x030353642b936c9d4213cad7bcb0fb8a1489cbe5": false,
+            "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb": false
+          },
+          "eip155:42161": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:42220": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:5042": {
+            "0x0258472a1410ac3ad720f1bc83f22b3c0af1fd9d": false
+          }
+        },
+        "enforce": {
+          "eip155:8453": {
+            "0x030353642b936c9d4213cad7bcb0fb8a1489cbe5": true,
+            "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb": true
+          },
+          "eip155:42161": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": true
+          },
+          "eip155:42220": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": true
+          },
+          "eip155:5042": {
+            "0x0258472a1410ac3ad720f1bc83f22b3c0af1fd9d": true
+          }
+        }
+      }
+    },
+    "cases": [
+      {
+        "id": "refund-without-order-enforced",
+        "note": "no lifecycleAuth, an enforced operator, global log: refused, nothing sent",
+        "order": "receiver-refund",
+        "withoutOrder": true,
+        "table": "declared",
+        "enforced": "baseA",
+        "mode": "log",
+        "decision": "reject",
+        "category": "missing"
+      },
+      {
+        "id": "release-without-order-enforced",
+        "note": "",
+        "order": "payer-release",
+        "withoutOrder": true,
+        "table": "declared",
+        "enforced": "baseA",
+        "mode": "log",
+        "decision": "reject",
+        "category": "missing"
+      },
+      {
+        "id": "payer-refund-before-expiry-enforced",
+        "note": "",
+        "order": "payer-refund-before-expiry",
+        "withoutOrder": false,
+        "table": "declared",
+        "enforced": "baseA",
+        "mode": "log",
+        "decision": "reject",
+        "category": "unauthorized_role"
+      },
+      {
+        "id": "receiver-release-enforced",
+        "note": "",
+        "order": "receiver-release",
+        "withoutOrder": false,
+        "table": "declared",
+        "enforced": "baseA",
+        "mode": "log",
+        "decision": "reject",
+        "category": "unauthorized_role"
+      },
+      {
+        "id": "declared-release-enforced",
+        "note": "",
+        "order": "declared-release",
+        "withoutOrder": false,
+        "table": "declared",
+        "enforced": "baseA",
+        "mode": "log",
+        "decision": "proceed"
+      },
+      {
+        "id": "receiver-refund-enforced",
+        "note": "",
+        "order": "receiver-refund",
+        "withoutOrder": false,
+        "table": "declared",
+        "enforced": "baseA",
+        "mode": "log",
+        "decision": "proceed"
+      },
+      {
+        "id": "refund-without-order-not-enforced",
+        "note": "the same refund for an operator not enforced: logged as missing, it goes on",
+        "order": "receiver-refund",
+        "withoutOrder": true,
+        "table": "declared",
+        "enforced": "none",
+        "mode": "log",
+        "decision": "proceed"
+      },
+      {
+        "id": "foreign-enforced-row",
+        "note": "the only enforced row names an operator Base does not declare: none counts",
+        "order": "receiver-refund",
+        "withoutOrder": true,
+        "table": "declared",
+        "enforced": "foreign",
+        "mode": "log",
+        "decision": "proceed"
+      },
+      {
+        "id": "enforced-without-declared-signer-payer-release",
+        "note": "an enforced operator with no declared signer takes what its parties sign",
+        "order": "payer-release",
+        "withoutOrder": false,
+        "table": "empty",
+        "enforced": "baseA",
+        "mode": "log",
+        "decision": "proceed"
+      },
+      {
+        "id": "other-operator-not-enforced",
+        "note": "Base/B, not enforced, under log: its unauthorized order goes on",
+        "order": "other-operator",
+        "withoutOrder": false,
+        "table": "declared",
+        "enforced": "baseA",
+        "mode": "log",
+        "decision": "proceed"
+      },
+      {
+        "id": "other-chain-not-enforced",
+        "note": "the enforced address on Base, ordered on Celo: not enforced there",
+        "order": "other-chain",
+        "withoutOrder": false,
+        "table": "declared",
+        "enforced": "baseA",
+        "mode": "log",
+        "decision": "proceed"
+      },
+      {
+        "id": "global-enforce-not-in-column",
+        "note": "global enforce: every operator",
+        "order": "receiver-refund",
+        "withoutOrder": true,
+        "table": "declared",
+        "enforced": "none",
+        "mode": "enforce",
+        "decision": "reject",
+        "category": "missing"
+      },
+      {
+        "id": "global-off-enforced",
+        "note": "global off is the emergency switch: no operator is checked",
+        "order": "receiver-refund",
+        "withoutOrder": true,
+        "table": "declared",
+        "enforced": "baseA",
+        "mode": "off",
+        "decision": "proceed"
+      }
+    ]
+  }
 }

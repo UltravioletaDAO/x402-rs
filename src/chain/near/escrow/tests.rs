@@ -4305,6 +4305,8 @@ fn the_evm_escrow_extra_keeps_its_exact_json() {
             token_collector: address(0x33),
             lifecycle_signers: None,
             lifecycle_signers_version: None,
+            lifecycle_enforced: None,
+            lifecycle_enforced_version: None,
         }),
         near_escrow: None,
         facilitator_address: None,

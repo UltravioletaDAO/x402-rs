@@ -607,7 +607,7 @@ where
         .ok_or_else(|| OperatorError::unsupported_network(&network))?;
     let evm_provider = get_evm_provider(facilitator, network)?;
     let abi = resolve_operator_abi(network, extra)?;
-    lifecycle_auth::gate(
+    let consumed = lifecycle_auth::gate(
         LifecycleAction::Release,
         lifecycle,
         network,
@@ -615,7 +615,14 @@ where
         abi,
     )
     .await?;
-    let tx_hash = execute_release(lifecycle, extra, &addrs, evm_provider, network, abi).await?;
+    let tx_hash = match execute_release(lifecycle, extra, &addrs, evm_provider, network, abi).await
+    {
+        Ok(tx_hash) => tx_hash,
+        Err(error) => {
+            hand_back_if_nothing_sent(consumed, &error);
+            return Err(error);
+        }
+    };
 
     info!(tx_hash = ?tx_hash, "Escrow release transaction submitted");
 
@@ -654,7 +661,7 @@ where
         .ok_or_else(|| OperatorError::unsupported_network(&network))?;
     let evm_provider = get_evm_provider(facilitator, network)?;
     let abi = resolve_operator_abi(network, extra)?;
-    lifecycle_auth::gate(
+    let consumed = lifecycle_auth::gate(
         LifecycleAction::RefundInEscrow,
         lifecycle,
         network,
@@ -662,8 +669,22 @@ where
         abi,
     )
     .await?;
-    let tx_hash =
-        execute_refund_in_escrow(lifecycle, extra, &addrs, evm_provider, network, abi).await?;
+    let tx_hash = match execute_refund_in_escrow(
+        lifecycle,
+        extra,
+        &addrs,
+        evm_provider,
+        network,
+        abi,
+    )
+    .await
+    {
+        Ok(tx_hash) => tx_hash,
+        Err(error) => {
+            hand_back_if_nothing_sent(consumed, &error);
+            return Err(error);
+        }
+    };
 
     info!(tx_hash = ?tx_hash, "Escrow refundInEscrow transaction submitted");
 
@@ -1396,7 +1417,78 @@ fn send_failure(error: crate::chain::FacilitatorLocalError) -> OperatorError {
         crate::chain::FacilitatorLocalError::SettlementUnconfirmed(tx, network) => {
             OperatorError::SettlementUnconfirmed(tx, network)
         }
-        e => OperatorError::ContractCall(crate::redact::scrub_urls(&format!("{e:?}"))),
+        e => OperatorError::ContractCall(format!(
+            "{}{}",
+            not_sent_prefix(&e),
+            crate::redact::scrub_urls(&format!("{e:?}"))
+        )),
+    }
+}
+
+/// How a send error starts when it proves the transaction never entered a
+/// mempool ([`refused_before_broadcast`]): the one mark
+/// [`nothing_was_broadcast`] trusts on a `ContractCall`.
+const NOT_SENT: &str = "not sent: ";
+
+/// [`NOT_SENT`] when `error` proves nothing was broadcast, `""` otherwise.
+fn not_sent_prefix(error: &crate::chain::FacilitatorLocalError) -> &'static str {
+    if refused_before_broadcast(error) {
+        NOT_SENT
+    } else {
+        ""
+    }
+}
+
+/// Whether a send failure proves the transaction never entered a mempool:
+/// this process refused it (no writer grant, a signer it does not hold, a gas
+/// estimate above the ceiling), or the node refused it before queueing it
+/// (`chain::evm::is_pre_broadcast_rejection`: a revert at estimation, funds,
+/// fees). Anything else -- a nonce error, a lost answer, a receipt that did not
+/// come, a mined revert -- may have a transaction behind it.
+fn refused_before_broadcast(error: &crate::chain::FacilitatorLocalError) -> bool {
+    use crate::chain::FacilitatorLocalError as E;
+    match error {
+        E::WriterLeaseUnavailable(_) | E::GasOverLimit { .. } => true,
+        E::ContractCall(message) => {
+            message.starts_with("refusing to send from")
+                || crate::chain::evm::is_pre_broadcast_rejection(message)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a failed `release` / `refundInEscrow` execution proves no
+/// transaction was broadcast, so its lifecycle order's nonce can be handed
+/// back (`lifecycle_auth::release_nonce`) and the same order retried.
+///
+/// The execution only reaches the chain through the send paths, whose errors
+/// are `SettlementUnconfirmed` (broadcast, no verdict) or `ContractCall`,
+/// marked [`NOT_SENT`] when the send was refused before any mempool. Every
+/// other error comes from the checks and reads before the send, as does an
+/// `eth_call` that failed.
+fn nothing_was_broadcast(error: &OperatorError) -> bool {
+    match error {
+        OperatorError::SettlementUnconfirmed(..) => false,
+        OperatorError::ContractCall(message) => {
+            message.starts_with(NOT_SENT) || message.starts_with("eth_call failed")
+        }
+        _ => true,
+    }
+}
+
+/// After a failed lifecycle execution: hand back the nonce its order
+/// consumed in the gate when the failure proves nothing was broadcast.
+/// Synchronous on purpose: wrapping the execution future in another would
+/// grow every settle future that holds it.
+fn hand_back_if_nothing_sent(consumed: Option<B256>, error: &OperatorError) {
+    if let Some(nonce) = consumed {
+        if nothing_was_broadcast(error) {
+            lifecycle_auth::release_nonce(nonce);
+            info!(
+                error = %error,
+                "escrow lifecycle execution sent nothing; its order may be retried"
+            );
+        }
     }
 }
 
@@ -1565,8 +1657,12 @@ async fn send_operator_tx(
                     "operator call failed; could not read code at the operator address"
                 ),
             }
-            return Err(OperatorError::ContractCall(crate::redact::scrub_urls(
-                &format!("{e:?} (operator={target}, selector={selector})"),
+            return Err(OperatorError::ContractCall(format!(
+                "{}{}",
+                not_sent_prefix(&e),
+                crate::redact::scrub_urls(&format!(
+                    "{e:?} (operator={target}, selector={selector})"
+                ))
             )));
         }
     };

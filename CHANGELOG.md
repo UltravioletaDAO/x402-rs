@@ -2,6 +2,29 @@
 
 ## [2.60.4] - 2026-12-03
 
+### Escrow lifecycle orders
+
+- **Per-operator enforcement.** `OperatorAddresses` gains a
+  `lifecycle_enforced` column. An operator listed there has its `release`
+  and `refundInEscrow` refused without an accepted lifecycle order even while
+  `ESCROW_LIFECYCLE_AUTH` is `log`. Only an operator of the network's
+  `payment_operators` counts, `off` still turns every check off, and
+  `enforce` still covers every operator.
+  - The column is empty in this release, so nothing changes yet.
+  - `/supported` announces the result per `escrow` entry
+    (`extra.lifecycleEnforced`, `extra.lifecycleEnforcedVersion: 1`).
+  - `GET /settle` lists the enforced operators per network next to
+    `escrowLifecycleAuth` (`escrowLifecycleEnforced`).
+- **A lifecycle order whose transaction never left can be retried.** Its
+  nonce is no longer spent when the transaction was refused before reaching a
+  mempool (by this process, or by the node at estimation), nor when the order
+  was refused because the operator owner could not be read. A transaction
+  that may have left still spends it, so a retry cannot send twice.
+- **The shared policy vector is version 2**
+  (`tests/fixtures/escrow/lifecycle-declared-signer-vector.json`). It adds
+  one case and an `enforce` section: the enforced tables, what `/supported`
+  announces under each global mode, and the decision matrix.
+
 ### Deploy
 
 - After the rollout, the deploy job compares the live `/supported` with

@@ -90,6 +90,11 @@ pub async fn get_settle_info() -> impl IntoResponse {
         // and reports, `enforce` refuses escrow release/refundInEscrow
         // without a valid `payload.lifecycleAuth`.
         "escrowLifecycleAuth": crate::payment_operator::lifecycle_auth::mode().as_str(),
+        // The operators whose release/refundInEscrow are refused without an
+        // accepted order while escrowLifecycleAuth is `log`, declared per
+        // network in OperatorAddresses (lifecycle_enforced), by CAIP-2 id;
+        // `{}` when none. Under `enforce` every operator is; under `off`, none.
+        "escrowLifecycleEnforced": crate::payment_operator::addresses::lifecycle_enforced_by_network(),
     }))
 }
 
@@ -24144,6 +24149,8 @@ mod accepts_negotiation_tests {
                 token_collector: crate::types::EvmAddress(Address::repeat_byte(0x33)),
                 lifecycle_signers: Some([(operator, signer)].into_iter().collect()),
                 lifecycle_signers_version: Some(1),
+                lifecycle_enforced: None,
+                lifecycle_enforced_version: None,
             }),
             near_escrow: None,
             facilitator_address: None,
@@ -28623,5 +28630,27 @@ mod register_jobs_replica_tests {
             Some(AGENT)
         );
         register_jobs::clear_stranded(&key);
+    }
+}
+
+#[cfg(test)]
+mod settle_info_tests {
+    /// `GET /settle` publishes the operators enforced per network next to the
+    /// global mode, from the table the gate reads: none today.
+    #[tokio::test]
+    async fn settle_info_publishes_the_enforced_operators() {
+        use axum::response::IntoResponse;
+        let response = super::get_settle_info().await.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["escrowLifecycleEnforced"],
+            serde_json::to_value(crate::payment_operator::addresses::lifecycle_enforced_by_network())
+                .unwrap()
+        );
+        assert_eq!(body["escrowLifecycleEnforced"], serde_json::json!({}));
+        assert!(body["escrowLifecycleAuth"].is_string());
     }
 }

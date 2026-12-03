@@ -695,6 +695,13 @@ testnet and a mainnet. `GET /supported` announces the result on every x402r `esc
 `EXECUTION_MARKET_LIFECYCLE_SIGNER`, on each network where Execution Market signs its own lifecycle orders; no other
 operator has one. The policy vector for the role is `tests/fixtures/escrow/lifecycle-declared-signer-vector.json`.
 
+An operator can also be **enforced**: listed in the `lifecycle_enforced` column of its network in
+`OperatorAddresses::for_network`, its `release` and `refundInEscrow` need an accepted lifecycle order even while
+`ESCROW_LIFECYCLE_AUTH` is `log` (`off` turns every check off). Only an operator of the network's
+`payment_operators` counts. No operator is enforced yet. `GET /supported` says it on each x402r `escrow` entry
+(`extra.lifecycleEnforced`, `extra.lifecycleEnforcedVersion`), `GET /settle` lists the enforced operators per
+network (`escrowLifecycleEnforced`), and the vector's `enforce` section holds the decisions.
+
 ---
 
 ## Configuration

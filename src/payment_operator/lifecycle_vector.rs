@@ -32,7 +32,7 @@ pub(crate) const FIXTURE: &str =
 /// compares the same digest of its copy. Regenerating the vector on purpose
 /// changes this constant with it.
 pub(crate) const FIXTURE_SHA256: &str =
-    "648acb9fa7fca1da2dcd012f8dec07fe94933a6ac96796ba588e7fa0cbf53e34";
+    "cf517db9f5740b0c92b2532d1e2825e134bb9fbfdf8cac4b6df328aab2a447d3";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +46,49 @@ pub(crate) struct Vector {
     /// table -> CAIP-2 network -> `{lifecycleSigners, lifecycleSignersVersion}`.
     pub announcements: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     pub cases: Vec<Case>,
+    /// Per-operator enforcement (version 2): the enforced tables, what
+    /// `/supported` announces under each, and the decision matrix.
+    pub enforce: EnforceSpec,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnforceSpec {
+    pub announcement: EnforceAnnouncementSpec,
+    pub enforced_tables: BTreeMap<String, Vec<EnforcedRow>>,
+    /// table -> global mode -> CAIP-2 network -> operator -> `lifecycleEnforced`.
+    pub announcements:
+        BTreeMap<String, BTreeMap<String, BTreeMap<String, BTreeMap<Address, bool>>>>,
+    pub cases: Vec<EnforceCase>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnforceAnnouncementSpec {
+    pub lifecycle_enforced_version: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct EnforcedRow {
+    pub network: String,
+    pub operator: Address,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnforceCase {
+    pub id: String,
+    /// The id of the case of `cases` whose order is submitted.
+    pub order: String,
+    pub without_order: bool,
+    /// The declared signers in force, a key of `tables`.
+    pub table: String,
+    /// The enforced operators in force, a key of `enforce.enforcedTables`.
+    pub enforced: String,
+    pub mode: String,
+    pub decision: String,
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,6 +213,42 @@ impl Vector {
                 addrs
             })
         }
+    }
+
+    /// [`Self::table`] with `enforced`'s rows in place of the real (empty)
+    /// enforced column.
+    pub fn table_enforcing(
+        &self,
+        name: &str,
+        enforced: &str,
+    ) -> impl Fn(Network) -> Option<OperatorAddresses> {
+        let declared = self.table(name);
+        let rows: Vec<(Network, Address)> = self
+            .enforce
+            .enforced_tables
+            .get(enforced)
+            .unwrap_or_else(|| panic!("no enforced table {enforced}"))
+            .iter()
+            .map(|r| (network(&r.network), r.operator))
+            .collect();
+        move |n| {
+            declared(n).map(|mut addrs| {
+                addrs.lifecycle_enforced = rows
+                    .iter()
+                    .filter(|(rn, _)| *rn == n)
+                    .map(|(_, op)| *op)
+                    .collect();
+                addrs
+            })
+        }
+    }
+
+    /// The case of `cases` with `id`.
+    pub fn case(&self, id: &str) -> &Case {
+        self.cases
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("no case {id}"))
     }
 
     pub fn key(&self, name: &str) -> &Key {

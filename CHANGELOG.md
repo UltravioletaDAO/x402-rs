@@ -28,9 +28,31 @@
   longer invites a retry.** A nonce error, a lost or garbled answer, or a
   refusal that follows an attempt that may have queued now answers `502`
   with `error: broadcast_uncertain` and `retryable: false`, and the order's
-  nonce stays spent. Until now a lost answer (a JSON-RPC internal error after
-  the node took the transaction) answered `502` with `retryable: true` and
-  `Retry-After: 30`, with or without a lifecycle order.
+  nonce stays spent. The answer carries `transaction` and `paymentId` when
+  every attempt that may have left was the same transaction, and neither when
+  the attempts signed different ones. Until now a lost answer (a JSON-RPC
+  internal error after the node took the transaction) answered `502` with
+  `retryable: true` and `Retry-After: 30`, with or without a lifecycle order.
+  A refusal outside the list of known ones (`transaction underpriced`, for
+  one) is read the same way: `broadcast_uncertain`, and the nonce stays
+  spent.
+
+### EVM sends
+
+- **A send whose RPC answered `503` is no longer read as refused because a
+  later attempt was.** After an HTTP `503` (or `429`, or a rate-limit
+  error) the transport sends the same bytes again, up to three more times,
+  and the facilitator read only the last answer. A `503` from a load
+  balancer whose node had taken the transaction, followed by a refused
+  connection, `txpool is full` or a nonce error on the next attempt, was
+  answered as nothing sent: the answer invited a retry, `txpool is full`
+  gave the signer's nonce back, and after a nonce error the same call could be
+  signed again under the next nonce. Each attempt is now read on its own: when one before the last
+  may have delivered the bytes, the send answers `502 settlement_unconfirmed`
+  with the transaction's hash, keeps the nonce reserved and signs nothing
+  else. The re-sends of the same bytes stay. This holds for every write
+  `send_transaction_from` sends: `exact`, `upto`, `escrow` and the relayed
+  ERC-8004 feedback.
 - `/accepts` never copies `lifecycleEnforced` or `lifecycleEnforcedVersion`
   into a merchant's requirement: like the declared signers, they are read
   from `/supported` only.

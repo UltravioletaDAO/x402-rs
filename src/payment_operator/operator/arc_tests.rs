@@ -1487,6 +1487,10 @@ fn signed_by_payer(
 }
 
 /// Run `run` with `ESCROW_LIFECYCLE_AUTH=enforce`, restoring it after.
+///
+/// The lock is held across `run` on purpose: it keeps every other test that
+/// writes the process-wide variables out for the whole run.
+#[allow(clippy::await_holding_lock)]
 async fn under_enforce<T>(run: impl std::future::Future<Output = T>) -> T {
     let _flags = test_rpc::ESCROW_FLAGS
         .lock()
@@ -1562,8 +1566,8 @@ async fn a_lifecycle_order_whose_send_may_have_left_is_not_retried() {
     })
     .await;
     assert!(
-        matches!(first, Err(OperatorError::BroadcastUncertain(_))),
-        "a send that may have left answers broadcast_uncertain: {first:?}"
+        matches!(first, Err(OperatorError::BroadcastUncertain(_, Some(_)))),
+        "a send that may have left answers broadcast_uncertain, with the hash of its one transaction: {first:?}"
     );
     assert!(sent_after_first >= 1, "the node took the transaction");
     assert!(

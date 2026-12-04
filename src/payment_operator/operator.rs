@@ -1482,7 +1482,8 @@ fn send_failure(error: crate::chain::FacilitatorLocalError) -> OperatorError {
 ///   stays;
 /// - otherwise (a nonce error, a lost answer, a refusal after an earlier
 ///   attempt that may have queued): [`OperatorError::BroadcastUncertain`], which
-///   never invites a retry.
+///   never invites a retry, with the hash when every attempt that may have
+///   left carried the same transaction.
 ///
 /// In every case but the first the claim stays spent: a transaction may be
 /// behind it.
@@ -1512,7 +1513,10 @@ fn after_failed_lifecycle(
                 error = %error,
                 "escrow lifecycle transaction may have been broadcast; answering not retryable"
             );
-            OperatorError::BroadcastUncertain(error.to_string())
+            let transaction = witness
+                .the_transaction()
+                .map(|(hash, network)| (TransactionHash::Evm(hash.0), network));
+            OperatorError::BroadcastUncertain(error.to_string(), transaction)
         }
     }
 }

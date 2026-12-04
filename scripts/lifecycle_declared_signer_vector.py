@@ -466,7 +466,8 @@ def enforce_cases():
                      note="Base/B, not enforced, under log: its unauthorized order goes on"),
         enforce_case("other-chain-not-enforced", "other-chain", "arbitrum", PROCEED,
                      note="the operator address Arbitrum enforces, ordered on Celo, which shares it"
-                          " and enforces nothing: not enforced there"),        enforce_case("global-enforce-not-in-column", "receiver-refund", "none", reject("missing"),
+                          " and enforces nothing: not enforced there"),
+        enforce_case("global-enforce-not-in-column", "receiver-refund", "none", reject("missing"),
                      mode="enforce", without_order=True, note="global enforce: every operator"),
         enforce_case("global-off-enforced", "receiver-refund", "baseA", PROCEED, mode="off",
                      without_order=True,

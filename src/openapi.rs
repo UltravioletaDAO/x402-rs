@@ -700,7 +700,8 @@ Under enforcement a missing or invalid order is 403 with a bounded `errorReason`
 `expired`, `deadline_too_far`, `replayed`, `unauthorized_role`); `owner_unverifiable` is 502 and retryable,
 and its nonce is not spent. Neither is the nonce of an order whose transaction never left: the same request can be
 retried. A `release` or `refundInEscrow` whose transaction may have left (a nonce error, a lost answer) is 502 with
-`error: broadcast_uncertain` and `retryable: false`, and its nonce stays spent: check the chain before anything else.
+`error: broadcast_uncertain` and `retryable: false`, plus `transaction` and `paymentId` when one transaction may have
+left, and its nonce stays spent: check the chain before anything else.
 
 **Escrow release/refund payload**:
 ```json

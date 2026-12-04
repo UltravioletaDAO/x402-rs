@@ -57,10 +57,14 @@ pub(crate) struct EnforceSpec {
     pub announcement: EnforceAnnouncementSpec,
     pub enforced_tables: BTreeMap<String, Vec<EnforcedRow>>,
     /// table -> global mode -> CAIP-2 network -> operator -> `lifecycleEnforced`.
-    pub announcements:
-        BTreeMap<String, BTreeMap<String, BTreeMap<String, BTreeMap<Address, bool>>>>,
+    pub announcements: Announcements,
     pub cases: Vec<EnforceCase>,
 }
+
+/// [`EnforceSpec::announcements`]: table -> global mode -> CAIP-2 network ->
+/// operator -> `lifecycleEnforced`.
+pub(crate) type Announcements =
+    BTreeMap<String, BTreeMap<String, BTreeMap<String, BTreeMap<Address, bool>>>>;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

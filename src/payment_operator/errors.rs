@@ -64,9 +64,8 @@ pub enum OperatorError {
     SettlementUnconfirmed(crate::types::TransactionHash, Network),
 
     /// A `release` / `refundInEscrow` send failed after one of its attempts
-    /// may have put the transaction in a node's hands (a nonce error, a lost
-    /// answer, a refusal that followed such an attempt), and no verdict came
-    /// back. It may be mined: never retryable, and the order's nonce stays
+    /// may have put the transaction in a node's hands (any answer: a node's
+    /// refusal, a nonce error, a lost answer), and no verdict came back. It may be mined: never retryable, and the order's nonce stays
     /// spent. It carries the hash when every attempt that may have left was the
     /// same transaction (`BroadcastWitness::the_transaction`), and none when
     /// the attempts signed different ones.

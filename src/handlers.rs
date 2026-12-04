@@ -18691,11 +18691,27 @@ mod settle_idempotency_tests {
             /// The node behind takes the transaction and the connection drops
             /// before any answer.
             TakenThenDropped,
+            /// The node behind takes the transaction; the caller reads this
+            /// JSON-RPC error at HTTP 200, and the gateway goes down right
+            /// after.
+            TakenThenErrorThenDown(i64, &'static str),
+            /// This HTTP status and body; the node behind never sees it.
+            Status(u16, &'static str),
+            /// The same, and the gateway goes down right after.
+            StatusThenDown(u16, &'static str),
         }
 
         /// What a load balancer answers when its connection to the node broke.
         const RESET: &str =
             "upstream connect error or disconnect/reset before headers. reset reason: connection termination";
+
+        /// What an RPC proxy answers, with HTTP 503, when every node it asked
+        /// failed it, one of them after it took the bytes: a JSON-RPC error of
+        /// its own.
+        const NO_BACKENDS: &str = r#"{"jsonrpc":"2.0","error":{"code":-32011,"message":"no backend is currently healthy to serve traffic"},"id":1}"#;
+
+        /// A provider's rate limit, as its body says it.
+        const RATE_LIMITED: &str = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32007,"message":"50/second request limit reached - reduce calls per second or upgrade your account"}}"#;
 
         #[derive(Default)]
         struct Script {
@@ -18706,6 +18722,10 @@ mod settle_idempotency_tests {
             down_after_estimate: bool,
             /// Every `eth_sendRawTransaction` the gateway received, raw.
             raw_sends: Vec<String>,
+            /// The gateway goes down as it answers this many more reads of the
+            /// signer's pending transaction count, the last read before a send
+            /// that allocates its nonce.
+            down_after_pending_counts: Option<usize>,
         }
 
         /// An RPC gateway in front of a `MockNode`: it can be down (the
@@ -18761,6 +18781,27 @@ mod settle_idempotency_tests {
                     return rpc_answer(estimate);
                 }
             }
+            if method == "eth_getTransactionCount" && request["params"][1] == "pending" {
+                let down = {
+                    let mut script = gateway.script.lock().unwrap();
+                    match script.down_after_pending_counts {
+                        Some(1) => {
+                            script.down_after_pending_counts = None;
+                            true
+                        }
+                        Some(n) => {
+                            script.down_after_pending_counts = Some(n - 1);
+                            false
+                        }
+                        None => false,
+                    }
+                };
+                if down {
+                    let count = pass_on(&gateway, &request).await;
+                    gateway.stop().await;
+                    return rpc_answer(count);
+                }
+            }
             let scripted = if method == "eth_sendRawTransaction" {
                 let mut script = gateway.script.lock().unwrap();
                 let raw = request["params"][0]
@@ -18793,11 +18834,7 @@ mod settle_idempotency_tests {
                 }
                 Some(SendAnswer::TakenThenStatusThenDown(code, text)) => {
                     let _ = pass_on(&gateway, &request).await;
-                    let going = gateway.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(40)).await;
-                        going.stop().await;
-                    });
+                    gateway.stop_soon();
                     status(code, text)
                 }
                 Some(SendAnswer::TakenThenDropped) => {
@@ -18805,6 +18842,16 @@ mod settle_idempotency_tests {
                     // Unwinds the connection's task without a panic message:
                     // the socket closes with no answer on it.
                     std::panic::resume_unwind(Box::new("the connection drops"))
+                }
+                Some(SendAnswer::TakenThenErrorThenDown(code, message)) => {
+                    let _ = pass_on(&gateway, &request).await;
+                    gateway.stop_soon();
+                    rpc_answer(error(code, message))
+                }
+                Some(SendAnswer::Status(code, text)) => status(code, text),
+                Some(SendAnswer::StatusThenDown(code, text)) => {
+                    gateway.stop_soon();
+                    status(code, text)
                 }
                 None => rpc_answer(pass_on(&gateway, &request).await),
             }
@@ -18827,6 +18874,15 @@ mod settle_idempotency_tests {
                     task.abort();
                     let _ = task.await;
                 }
+            }
+
+            /// Down once the answer being written has left.
+            fn stop_soon(&self) {
+                let going = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    going.stop().await;
+                });
             }
 
             fn script_sends(&self, sends: impl IntoIterator<Item = SendAnswer>) {
@@ -19078,30 +19134,6 @@ mod settle_idempotency_tests {
             (first, after_first, second, node.sent().len())
         }
 
-        /// A refusal that proves nothing was sent hands the nonce back: the
-        /// retry runs and its transaction is the only one.
-        async fn refused_then_retried(
-            class: &str,
-            body: &str,
-            script: impl FnOnce(&MockNode, &Gateway),
-        ) {
-            let _armed = arm_settling();
-            let _mode = lifecycle_mode("enforce");
-            let _store = store();
-            let (node, gateway, facilitator) = behind_a_gateway(Network::Base).await;
-            script(&node, &gateway);
-            let (first, after_first, second, sent) =
-                twice(class, &facilitator, &node, body, false, async {}).await;
-            assert_eq!(after_first, 0, "{class}: nothing left: {first:?}");
-            assert_ne!(first.0, StatusCode::OK, "{class}");
-            assert_eq!(
-                second.0,
-                StatusCode::OK,
-                "{class}: the retry runs: {second:?}"
-            );
-            assert_eq!(sent, 1, "{class}");
-        }
-
         /// A failure after which a transaction may be on its way keeps the
         /// nonce spent: the same order again is `replayed` and nothing more
         /// goes out.
@@ -19193,6 +19225,57 @@ mod settle_idempotency_tests {
             let second = settle_on(&facilitator, "real-2", &real).await;
             assert!(replayed(&second), "{second:?}");
             assert_eq!(node.sent().len(), 1, "one signed order, one transaction");
+        }
+
+        /// The node takes the transaction and a stale answer says `nonce too
+        /// low`; the send's own retry then finds the RPC down, its connection
+        /// refused at the send. That proves only that the retry's transaction
+        /// never left: the first one may be in a pool, so the order stays spent
+        /// and the answer names it.
+        #[tokio::test]
+        async fn a_nonce_error_then_an_outage_at_the_retry_keeps_the_order_spent() {
+            let _armed = arm_settling();
+            let _mode = lifecycle_mode("enforce");
+            let _store = store();
+            let (node, gateway, facilitator) = behind_a_gateway(Network::Base).await;
+            gateway.script_sends([SendAnswer::TakenThenError(
+                -32000,
+                "nonce too low: next nonce 1, tx nonce 0",
+            )]);
+            // The first read is the first attempt's, the second the retry's.
+            gateway.script.lock().unwrap().down_after_pending_counts = Some(2);
+            let signed = release(53, &payer(), B256::repeat_byte(0xfd), in_ten_minutes());
+            let (first, after_first, second, sent) = twice(
+                "nonce-error-then-outage",
+                &facilitator,
+                &node,
+                &signed,
+                true,
+                gateway.start(),
+            )
+            .await;
+            assert!(
+                gateway
+                    .script
+                    .lock()
+                    .unwrap()
+                    .down_after_pending_counts
+                    .is_none(),
+                "the retry read its nonce"
+            );
+            assert_eq!(
+                gateway.sends_received(),
+                (1, 1),
+                "the retry's send never arrived"
+            );
+            assert_eq!(
+                after_first, 1,
+                "the node took the first transaction: {first:?}"
+            );
+            assert_eq!(body(&first)["error"], "broadcast_uncertain", "{first:?}");
+            assert!(body(&first)["transaction"].is_string(), "{first:?}");
+            assert!(replayed(&second), "{second:?}");
+            assert_eq!(sent, 1, "one signed order, one transaction");
         }
 
         /// The node takes the transaction and a stale answer says `nonce too
@@ -19299,26 +19382,34 @@ mod settle_idempotency_tests {
             assert_eq!(body(&first)["retryable"], json!(false), "{first:?}");
         }
 
-        /// `txpool is full`: the node never queued it, the nonce goes back.
+        /// `txpool is full`: the request left, and a refusal does not prove
+        /// that no node took the bytes (behind a load balancer another node may
+        /// have), so the order stays spent and the answer names the one
+        /// transaction to look up.
         #[tokio::test]
-        async fn a_full_txpool_leaves_a_release_retryable() {
-            refused_then_retried(
+        async fn a_full_txpool_keeps_a_release_spent() {
+            let first = left_then_replayed(
                 "txpool-full",
                 &release(10, &payer(), B256::repeat_byte(0xb0), in_ten_minutes()),
+                0,
                 |_, gateway| gateway.script_sends([SendAnswer::Refused(-32000, "txpool is full")]),
             )
             .await;
+            assert_eq!(body(&first)["error"], "broadcast_uncertain", "{first:?}");
+            assert!(body(&first)["transaction"].is_string(), "{first:?}");
         }
 
         /// The same for a `refundInEscrow`.
         #[tokio::test]
-        async fn a_full_txpool_leaves_a_refund_retryable() {
-            refused_then_retried(
+        async fn a_full_txpool_keeps_a_refund_spent() {
+            let first = left_then_replayed(
                 "refund-txpool-full",
                 &refund(11, &payer(), B256::repeat_byte(0xb1)),
+                0,
                 |_, gateway| gateway.script_sends([SendAnswer::Refused(-32000, "txpool is full")]),
             )
             .await;
+            assert_eq!(body(&first)["error"], "broadcast_uncertain", "{first:?}");
         }
 
         /// Refused before anything is signed, twice: the nonce goes back after
@@ -19617,9 +19708,8 @@ mod settle_idempotency_tests {
             assert_eq!(gateway.sends_received(), (4, 1), "one transaction");
         }
 
-        /// Under `log` and with no order, which is what production runs: a
-        /// transaction the node took behind a 503 is never answered as one the
-        /// caller may send again.
+        /// Under `log` and with no order: a transaction the node took behind a
+        /// 503 is never answered as one the caller may send again.
         #[tokio::test]
         async fn a_503_then_a_refused_connection_never_invites_a_retry_without_an_order() {
             let _armed = arm_settling();
@@ -19716,6 +19806,341 @@ mod settle_idempotency_tests {
                 "{sends} sends, {distinct} transactions"
             );
             assert!(body(&first).get("transaction").is_none(), "{first:?}");
+        }
+
+        /// The node takes the transaction and an RPC proxy in front of it
+        /// answers HTTP 503 with a JSON-RPC error of its own; the transport
+        /// sends the same bytes again, and by then the connection is refused.
+        /// A JSON-RPC error inside a 503 is not a node's verdict:
+        /// `settlement_unconfirmed` with the hash, and the order stays spent.
+        #[tokio::test]
+        async fn a_proxy_503_then_a_refused_connection_keeps_the_order_spent() {
+            let _armed = arm_settling();
+            let _mode = lifecycle_mode("enforce");
+            let _store = store();
+            let (node, gateway, facilitator) = behind_a_gateway(Network::Base).await;
+            gateway.script_sends([SendAnswer::TakenThenStatusThenDown(503, NO_BACKENDS)]);
+            let signed = release(40, &payer(), B256::repeat_byte(0xf0), in_ten_minutes());
+            let (first, after_first, second, sent) = twice(
+                "proxy-503-then-refused",
+                &facilitator,
+                &node,
+                &signed,
+                true,
+                gateway.start(),
+            )
+            .await;
+            assert_eq!(after_first, 1, "the node took the transaction: {first:?}");
+            assert_eq!(body(&first)["error"], "settlement_unconfirmed", "{first:?}");
+            assert!(body(&first)["transaction"].is_string(), "{first:?}");
+            assert!(replayed(&second), "{second:?}");
+            assert_eq!(sent, 1, "one signed order, one transaction");
+        }
+
+        /// The same proxy 503, then `txpool is full` on the transport's next
+        /// attempt. Had a second send been made (once the first is mined, a
+        /// nonce error), it would have been signed under another nonce: none
+        /// is.
+        #[tokio::test]
+        async fn a_proxy_503_then_a_full_txpool_keeps_the_order_spent() {
+            let (first, gateway) = left_then_replayed_through(
+                "proxy-503-then-txpool-full",
+                &release(41, &payer(), B256::repeat_byte(0xf1), in_ten_minutes()),
+                1,
+                |_, gateway| {
+                    gateway.script_sends([
+                        SendAnswer::TakenThenStatus(503, NO_BACKENDS),
+                        SendAnswer::Refused(-32000, "txpool is full"),
+                        SendAnswer::Refused(-32000, "nonce too low: next nonce 1, tx nonce 0"),
+                    ])
+                },
+            )
+            .await;
+            assert_eq!(body(&first)["error"], "settlement_unconfirmed", "{first:?}");
+            assert_eq!(
+                gateway.sends_received(),
+                (2, 1),
+                "one transaction, sent twice"
+            );
+        }
+
+        /// One request: the proxy 503, then a nonce error on the transport's
+        /// next attempt (the transaction is in a block by then). The send does
+        /// not sign the release again under another nonce.
+        #[tokio::test]
+        async fn a_proxy_503_then_a_nonce_error_signs_no_second_transaction() {
+            let (first, gateway) = left_then_replayed_through(
+                "proxy-503-then-nonce-error",
+                &release(42, &payer(), B256::repeat_byte(0xf2), in_ten_minutes()),
+                1,
+                |_, gateway| {
+                    gateway.script_sends([
+                        SendAnswer::TakenThenStatus(503, NO_BACKENDS),
+                        SendAnswer::Refused(-32000, "nonce too low: next nonce 1, tx nonce 0"),
+                    ])
+                },
+            )
+            .await;
+            assert_eq!(body(&first)["error"], "settlement_unconfirmed", "{first:?}");
+            assert_eq!(
+                gateway.sends_received(),
+                (2, 1),
+                "one transaction, sent twice"
+            );
+        }
+
+        /// Under `log` and with no order: the proxy 503 and a refused
+        /// connection never answer as a transaction the caller may send again.
+        #[tokio::test]
+        async fn a_proxy_503_then_a_refused_connection_never_invites_a_retry_without_an_order() {
+            let _armed = arm_settling();
+            let _mode = lifecycle_mode("log");
+            let _store = store();
+            let (node, gateway, facilitator) = behind_a_gateway(Network::Base).await;
+            gateway.script_sends([SendAnswer::TakenThenStatusThenDown(503, NO_BACKENDS)]);
+            let unsigned = without_order(&release(
+                43,
+                &payer(),
+                B256::repeat_byte(0xf3),
+                in_ten_minutes(),
+            ));
+            let first = settle_on(&facilitator, "proxy-503-log", &unsigned).await;
+            assert_eq!(node.sent().len(), 1, "the node took it");
+            assert!(!invites_a_retry(&first), "{first:?}");
+            assert_eq!(body(&first)["error"], "settlement_unconfirmed", "{first:?}");
+        }
+
+        /// The proxy 503 on every attempt the transport makes.
+        #[tokio::test]
+        async fn only_proxy_503s_keep_the_order_spent() {
+            let (first, gateway) = left_then_replayed_through(
+                "only-proxy-503s",
+                &release(44, &payer(), B256::repeat_byte(0xf4), in_ten_minutes()),
+                4,
+                |_, gateway| {
+                    gateway.script_sends(vec![SendAnswer::TakenThenStatus(503, NO_BACKENDS); 4])
+                },
+            )
+            .await;
+            assert_eq!(body(&first)["error"], "settlement_unconfirmed", "{first:?}");
+            assert_eq!(gateway.sends_received(), (4, 1), "one transaction");
+        }
+
+        /// A gateway's own JSON-RPC error at HTTP 200 that the transport sends
+        /// again on (`-32055`), after the node took the transaction, and then a
+        /// refused connection.
+        #[tokio::test]
+        async fn a_gateway_error_at_200_then_a_refused_connection_keeps_the_order_spent() {
+            let _armed = arm_settling();
+            let _mode = lifecycle_mode("enforce");
+            let _store = store();
+            let (node, gateway, facilitator) = behind_a_gateway(Network::Base).await;
+            gateway.script_sends([SendAnswer::TakenThenErrorThenDown(
+                -32055,
+                "No nodes available",
+            )]);
+            let signed = release(45, &payer(), B256::repeat_byte(0xf5), in_ten_minutes());
+            let (first, after_first, second, sent) = twice(
+                "gateway-error-then-refused",
+                &facilitator,
+                &node,
+                &signed,
+                true,
+                gateway.start(),
+            )
+            .await;
+            assert_eq!(after_first, 1, "the node took the transaction: {first:?}");
+            assert_eq!(body(&first)["error"], "settlement_unconfirmed", "{first:?}");
+            assert!(replayed(&second), "{second:?}");
+            assert_eq!(sent, 1, "one signed order, one transaction");
+        }
+
+        /// A load balancer that hands one send to several nodes answers with
+        /// the refusal of one while another took the transaction. A refusal
+        /// proves nothing about the other nodes: `broadcast_uncertain` with
+        /// the hash, and the order stays spent, also once the first
+        /// transaction is mined and a second send would meet a nonce error.
+        #[tokio::test]
+        async fn a_node_refusal_keeps_the_order_spent() {
+            let (first, gateway) = left_then_replayed_through(
+                "refused-while-taken",
+                &release(46, &payer(), B256::repeat_byte(0xf6), in_ten_minutes()),
+                1,
+                |_, gateway| {
+                    gateway.script_sends([
+                        SendAnswer::TakenThenError(-32000, "txpool is full"),
+                        SendAnswer::Refused(-32000, "nonce too low: next nonce 1, tx nonce 0"),
+                    ])
+                },
+            )
+            .await;
+            assert_eq!(body(&first)["error"], "broadcast_uncertain", "{first:?}");
+            assert!(body(&first)["transaction"].is_string(), "{first:?}");
+            assert_eq!(gateway.sends_received(), (1, 1), "no second send");
+        }
+
+        /// A rate limit reached no node: the transport's next attempt is the
+        /// only one that may have, and a refusal of it gives the signer's
+        /// nonce back, so the signer's next transaction takes the same one.
+        /// The answer is the refusal's (`broadcast_uncertain`, not
+        /// `settlement_unconfirmed`), and the order stays spent: the rate
+        /// limited request left this process. Both kinds of rate limit: an
+        /// HTTP 429, and a JSON-RPC error at HTTP 200.
+        #[tokio::test]
+        async fn a_rate_limit_then_a_refusal_gives_the_signers_nonce_back() {
+            let limits = [
+                SendAnswer::Status(429, RATE_LIMITED),
+                SendAnswer::Refused(
+                    -32007,
+                    "50/second request limit reached - reduce calls per second or upgrade your account",
+                ),
+            ];
+            for (i, limit) in limits.into_iter().enumerate() {
+                // Order nonces and idempotency keys outlive a round: new ones each.
+                let round = 2 * i as u8;
+                let _armed = arm_settling();
+                let _mode = lifecycle_mode("enforce");
+                let _store = store();
+                let (node, gateway, facilitator) = behind_a_gateway(Network::Base).await;
+                gateway.script_sends([limit, SendAnswer::Refused(-32000, "txpool is full")]);
+                let key = payer();
+                let refused = release(
+                    47 + u64::from(round),
+                    &key,
+                    B256::repeat_byte(0xf7 + round),
+                    in_ten_minutes(),
+                );
+                let first = settle_on(&facilitator, &format!("limited-{i}"), &refused).await;
+                assert_eq!(
+                    body(&first)["error"],
+                    "broadcast_uncertain",
+                    "{i}: {first:?}"
+                );
+                assert!(!invites_a_retry(&first), "{i}: {first:?}");
+                let again = settle_on(&facilitator, &format!("limited-{i}"), &refused).await;
+                assert!(replayed(&again), "{i}: {again:?}");
+                let next = release(
+                    48 + u64::from(round),
+                    &key,
+                    B256::repeat_byte(0xf8 + round),
+                    in_ten_minutes(),
+                );
+                let after = settle_on(&facilitator, &format!("after-limit-{i}"), &next).await;
+                assert_eq!(after.0, StatusCode::OK, "{i}: {after:?}");
+                assert_eq!(node.sent().len(), 1, "{i}: only the next one left");
+                let nonces = gateway.nonces_received();
+                assert_eq!(nonces.len(), 3, "{i}: {nonces:?}");
+                assert!(
+                    nonces.iter().all(|n| *n == nonces[0]),
+                    "{i}: the refused nonce is the next one's: {nonces:?}"
+                );
+            }
+        }
+
+        /// A rate limit, then the connection refused: the rate-limited request
+        /// left this process, so the order stays spent.
+        #[tokio::test]
+        async fn a_rate_limit_then_a_refused_connection_keeps_the_order_spent() {
+            let _armed = arm_settling();
+            let _mode = lifecycle_mode("enforce");
+            let _store = store();
+            let (node, gateway, facilitator) = behind_a_gateway(Network::Base).await;
+            gateway.script_sends([SendAnswer::StatusThenDown(429, RATE_LIMITED)]);
+            let signed = release(51, &payer(), B256::repeat_byte(0xfb), in_ten_minutes());
+            let (first, after_first, second, sent) = twice(
+                "limit-then-refused",
+                &facilitator,
+                &node,
+                &signed,
+                true,
+                gateway.start(),
+            )
+            .await;
+            assert_eq!(after_first, 0, "{first:?}");
+            assert_eq!(body(&first)["error"], "broadcast_uncertain", "{first:?}");
+            assert!(replayed(&second), "{second:?}");
+            assert_eq!(sent, 0);
+        }
+
+        /// Three attempts inside one send: a 503 whose node took the bytes, a
+        /// rate limit, and a refusal. The first one still counts, however many
+        /// attempts come after it.
+        #[tokio::test]
+        async fn a_503_then_a_rate_limit_then_a_refusal_keeps_the_order_spent() {
+            let (first, gateway) = left_then_replayed_through(
+                "503-limit-refusal",
+                &release(52, &payer(), B256::repeat_byte(0xfc), in_ten_minutes()),
+                1,
+                |_, gateway| {
+                    gateway.script_sends([
+                        SendAnswer::TakenThenStatus(503, RESET),
+                        SendAnswer::Status(429, RATE_LIMITED),
+                        SendAnswer::Refused(-32000, "txpool is full"),
+                    ])
+                },
+            )
+            .await;
+            assert_eq!(body(&first)["error"], "settlement_unconfirmed", "{first:?}");
+            assert_eq!(
+                gateway.sends_received(),
+                (3, 1),
+                "one transaction, sent three times"
+            );
+        }
+
+        /// The receipt rail (an `exact` send under an admission): the node
+        /// takes the stored bytes, a 503 comes back with `answer`, and the
+        /// transport's next attempt finds the connection refused. The answer is
+        /// the stored hash, and the admission is never released.
+        async fn a_503_under_an_admission(class: &str, answer: &'static str) {
+            use crate::chain::evm::{MetaEvmProvider as _, MetaTransaction};
+            let _armed = arm_settling();
+            let (node, gateway, _facilitator) = behind_a_gateway(Network::Base).await;
+            let mut via = node.clone();
+            via.url = format!("http://{}/", gateway.addr);
+            let provider = test_rpc::provider(Network::Base, &via, true).await;
+            gateway.script_sends([SendAnswer::TakenThenStatusThenDown(503, answer)]);
+            let sent = crate::receipts::with_test_admission(async {
+                provider
+                    .send_transaction(MetaTransaction {
+                        witness: None,
+                        authorization_list: None,
+                        gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
+                        to: Address::repeat_byte(0x33),
+                        calldata: alloy::primitives::Bytes::from_static(&[0u8; 4]),
+                        confirmations: 1,
+                    })
+                    .await
+            })
+            .await;
+            assert!(
+                sent.latched && sent.unsent.is_none(),
+                "{class}: an admission that sent is never released"
+            );
+            let stored = sent.prepared.as_ref().expect("stored before the send")["transactionHash"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            match &sent.output {
+                Err(FacilitatorLocalError::SettlementUnconfirmed(tx, _)) => {
+                    assert_eq!(tx.to_string(), stored, "{class}")
+                }
+                other => panic!(
+                    "{class}: expected the stored hash, got {:?}",
+                    other.as_ref().map(|receipt| receipt.transaction_hash)
+                ),
+            }
+            assert_eq!(node.sent().len(), 1, "{class}: one transaction");
+        }
+
+        #[tokio::test]
+        async fn a_503_under_a_receipt_admission_answers_the_stored_hash() {
+            a_503_under_an_admission("plain 503", RESET).await;
+        }
+
+        #[tokio::test]
+        async fn a_proxy_503_under_a_receipt_admission_answers_the_stored_hash() {
+            a_503_under_an_admission("proxy 503", NO_BACKENDS).await;
         }
 
         /// `/accepts` hands back a merchant's requirement with facilitator

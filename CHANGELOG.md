@@ -15,44 +15,31 @@
     (`extra.lifecycleEnforced`, `extra.lifecycleEnforcedVersion: 1`).
   - `GET /settle` lists the enforced operators per network next to
     `escrowLifecycleAuth` (`escrowLifecycleEnforced`).
-- **A lifecycle order whose transaction never left can be retried.** The
-  send records whether any of its attempts may have put the transaction in a
-  node's hands. When none did (refused by this process, refused by the node
-  at estimation or on grounds that keep it out of every pool, an RPC that
-  could not be reached), the order's nonce goes back and the same request can
-  be sent again; so does the nonce of an order refused because the operator
-  owner could not be read. An order hands back only its own entry in the
-  replay guard, never one that a later order with the same nonce took over
-  once the first one's deadline had passed.
+- **A lifecycle order goes back only when nothing of its send left the
+  facilitator.** The send records whether any of its attempts may have put the
+  transaction in a node's hands, and only an attempt whose request never left
+  does not: a connection refused, a request that could not be built. When none
+  left (nothing was signed: refused here, or refused by the node at
+  estimation; or every request of the send was refused that way), the order's
+  nonce goes back and the same request can be sent again; so does the nonce of
+  an order refused because the operator owner could not be read. An order hands
+  back only its own entry in the replay guard, never one that a later order
+  with the same nonce took over once the first one's deadline had passed.
 - **A `release` or `refundInEscrow` whose transaction may have left no
-  longer invites a retry.** A nonce error, a lost or garbled answer, or a
-  refusal that follows an attempt that may have queued now answers `502`
-  with `error: broadcast_uncertain` and `retryable: false`, and the order's
-  nonce stays spent. The answer carries `transaction` and `paymentId` when
-  every attempt that may have left was the same transaction, and neither when
-  the attempts signed different ones. Until now a lost answer (a JSON-RPC
-  internal error after the node took the transaction) answered `502` with
-  `retryable: true` and `Retry-After: 30`, with or without a lifecycle order.
-  A refusal outside the list of known ones (`transaction underpriced`, for
-  one) is read the same way: `broadcast_uncertain`, and the nonce stays
-  spent.
-
-### EVM sends
-
-- **A send whose RPC answered `503` is no longer read as refused because a
-  later attempt was.** After an HTTP `503` (or `429`, or a rate-limit
-  error) the transport sends the same bytes again, up to three more times,
-  and the facilitator read only the last answer. A `503` from a load
-  balancer whose node had taken the transaction, followed by a refused
-  connection, `txpool is full` or a nonce error on the next attempt, was
-  answered as nothing sent: the answer invited a retry, `txpool is full`
-  gave the signer's nonce back, and after a nonce error the same call could be
-  signed again under the next nonce. Each attempt is now read on its own: when one before the last
-  may have delivered the bytes, the send answers `502 settlement_unconfirmed`
-  with the transaction's hash, keeps the nonce reserved and signs nothing
-  else. The re-sends of the same bytes stay. This holds for every write
-  `send_transaction_from` sends: `exact`, `upto`, `escrow` and the relayed
-  ERC-8004 feedback.
+  longer invites a retry.** Once a request of the send has left, every answer
+  counts as a transaction that may have left, a node's refusal included:
+  behind a load balancer the refusal can come from one node while another took
+  the transaction. A refusal (`txpool is full`, a signer short of gas,
+  `transaction underpriced`), a nonce error, or a lost or garbled answer now
+  answers `502` with `error: broadcast_uncertain` and `retryable: false`, and
+  the order's nonce stays spent: to try again, check the chain and sign a new
+  order (an order's deadline is at most 15 minutes away by default). The
+  answer carries `transaction` and `paymentId` when every attempt that may
+  have left was the same transaction, and neither when the attempts signed
+  different ones. The same answers hold without a lifecycle order. Until now
+  `txpool is full` answered `502` with `retryable: true` and
+  `Retry-After: 30`, and so did a lost answer (a JSON-RPC internal error after
+  the node took the transaction), with or without a lifecycle order.
 - `/accepts` never copies `lifecycleEnforced` or `lifecycleEnforcedVersion`
   into a merchant's requirement: like the declared signers, they are read
   from `/supported` only.
@@ -60,6 +47,35 @@
   (`tests/fixtures/escrow/lifecycle-declared-signer-vector.json`). It adds
   one case and an `enforce` section: the enforced tables, what `/supported`
   announces under each global mode, and the decision matrix.
+
+### EVM sends
+
+- **A send whose RPC answered `503` or a gateway error is no longer read as
+  refused because a later attempt was.** After an HTTP `503` (whatever its
+  body) or `429`, or a JSON-RPC error the transport reads as passing (a rate
+  limit, `-32055`, `header not found`), the transport sends the same bytes
+  again, up to three more times, and the facilitator read only the last
+  answer. A `503` from a load balancer or an RPC proxy whose node had taken
+  the transaction, with a plain body or with a JSON-RPC error of the proxy's
+  own, followed by a refused connection, `txpool is full` or a nonce error on
+  the next attempt, was answered as nothing sent: the answer invited a retry,
+  `txpool is full` gave the signer's nonce back, and after a nonce error the
+  same call could be signed again under the next nonce. Each attempt is now
+  read on its own: one the transport sent again counts as possibly delivered,
+  unless its answer was a rate limit (HTTP `429`, or a rate-limit JSON-RPC
+  error), which no node sees. When one before the last may have delivered the
+  bytes, the send answers `502 settlement_unconfirmed` with the transaction's
+  hash, keeps the nonce reserved and signs nothing else. The re-sends of the
+  same bytes stay. This holds for every write `send_transaction_from` sends:
+  `exact`, `upto`, `escrow` and the relayed ERC-8004 feedback.
+- **A signer's nonce after a `503` that delivered nothing.** A `503` cannot
+  say whether a node took the bytes, so after one the signer's nonce is never
+  handed back, even when the next attempt is refused (`txpool is full`) and no
+  node took anything. That nonce then stays unused: the signer's next
+  transactions take the nonces after it and wait behind it until the
+  facilitator trusts the chain's count again (120 s without a send from that
+  signer, or 300 s after the two counts drift apart). This holds for every
+  write above, `exact` included.
 
 ### Deploy
 

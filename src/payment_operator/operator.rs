@@ -1472,18 +1472,21 @@ fn send_failure(error: crate::chain::FacilitatorLocalError) -> OperatorError {
 /// becomes of the nonce its lifecycle order consumed in the gate.
 ///
 /// The send records in `witness` whether any of its attempts may have put the
-/// transaction in a node's hands (`chain::evm::BroadcastWitness`):
-/// - none did: nothing the execution signed can be mined, so the order's own
+/// transaction in a node's hands (`chain::evm::BroadcastWitness`), and only an
+/// attempt whose request never left this process does not:
+/// - none did (nothing was signed, or every request of it was refused before
+///   it left): nothing the execution signed can be mined, so the order's own
 ///   claim goes back (`lifecycle_auth::hand_back`) and the same order can be
 ///   retried, and the error answers as it always did;
 /// - one did and its receipt was read: the error is the chain's verdict on
 ///   that one transaction (a mined revert), and stays;
 /// - one did and no verdict came back: `SettlementUnconfirmed`, with its hash,
 ///   stays;
-/// - otherwise (a nonce error, a lost answer, a refusal after an earlier
-///   attempt that may have queued): [`OperatorError::BroadcastUncertain`], which
-///   never invites a retry, with the hash when every attempt that may have
-///   left carried the same transaction.
+/// - otherwise (a node's refusal, which behind a load balancer does not prove
+///   that no other node took the bytes, a nonce error, a lost answer):
+///   [`OperatorError::BroadcastUncertain`], which never invites a retry, with
+///   the hash when every attempt that may have left carried the same
+///   transaction.
 ///
 /// In every case but the first the claim stays spent: a transaction may be
 /// behind it.

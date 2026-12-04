@@ -833,15 +833,16 @@ pub struct MetaTransaction {
 /// hands, and whether a receipt came back for the last of them.
 ///
 /// An attempt counts from the moment its signed bytes are handed to the
-/// transport, and stops counting only when the answer proves no node took
-/// them ([`send_proved_unsent`]): the request never left this process, or a
-/// node refused the transaction on grounds that leave it out of every pool.
-/// A nonce error counts (the node may hold the transaction under that
-/// nonce), and so does any answer that is not a refusal: a lost or garbled
-/// answer, a timeout, an internal error. One attempt is one
+/// transport, and stops counting only when its request never left this
+/// process ([`send_proved_unsent`]): the connection was refused, or the
+/// request was never built or serialized. Every answer leaves it counted, a
+/// node's refusal too: behind a load balancer the node that refused may not
+/// be the only one that saw the bytes (one that hands a send to several nodes
+/// can answer with the refusal of one while another took them), so no answer
+/// proves that no node holds the transaction. One attempt is one
 /// `eth_sendRawTransaction` call, which the transport may send several times
-/// over ([`SendAttempts`]): when any of those may have delivered the bytes, the
-/// attempt counts whatever the last of them answered.
+/// over ([`SendAttempts`]): the attempt stops counting only when none of
+/// those left this process.
 ///
 /// Shared by clone: the caller keeps one handle and the send marks the other.
 /// It is read after the send has returned, so the marks are final by then.
@@ -904,28 +905,45 @@ impl BroadcastWitness {
     }
 }
 
-/// What the transport attempts inside one `eth_sendRawTransaction` call may
-/// have delivered: one mark per attempt, in order.
+/// What the transport's attempts inside one `eth_sendRawTransaction` call let
+/// out: two marks per attempt, in order.
 ///
 /// `RetryBackoffLayer` sends the same request again, up to
 /// `MAX_RATE_LIMIT_RETRIES` more times inside one call, after an HTTP 429 or
-/// 503 or a rate-limit refusal, and the caller reads only the last attempt's
-/// error. A 503 can come from a load balancer whose node already took the
-/// transaction ([`broadcast_may_have_queued`]), and a later attempt that is
-/// refused (a refused connection, `txpool is full`, a nonce error) proves
-/// nothing about it. [`SendAttemptsLayer`] reads every attempt below the retry
-/// layer and marks it here; [`EvmProvider::send_transaction_from`] reads the
-/// attempts before the last with the error, which is the last one's and is
-/// judged on its own. Re-sending the same bytes stays: it cannot sign anything
-/// new.
+/// 503, or a JSON-RPC error it reads as passing (a rate limit, `-32055`,
+/// `header not found`), and the caller reads only the last attempt's error. Any of those but a rate limit can come from a gateway
+/// whose node already took the transaction: an RPC proxy answers 503 with a
+/// JSON-RPC error of its own when the node it asked took the bytes and its
+/// answer was lost. A later attempt that is refused (a refused connection,
+/// `txpool is full`, a nonce error) proves nothing about the earlier one.
+/// [`SendAttemptsLayer`] marks every attempt below the retry layer: whether its
+/// request left this process ([`send_proved_unsent`]) and whether it may have
+/// delivered the bytes ([`resent_attempt_may_have_delivered`]).
+/// [`EvmProvider::send_transaction_from`] reads the attempts before the last
+/// from these marks, and the last one from its error, judged on its own.
+/// Re-sending the same bytes stays: it cannot sign anything new.
 #[derive(Clone, Debug, Default)]
-struct SendAttempts(Arc<std::sync::Mutex<Vec<bool>>>);
+struct SendAttempts(Arc<std::sync::Mutex<AttemptMarks>>);
+
+#[derive(Debug, Default)]
+struct AttemptMarks {
+    /// Whether each attempt's request left this process.
+    left: Vec<bool>,
+    /// Whether each attempt may have delivered the bytes to a node.
+    delivered: Vec<bool>,
+}
 
 impl SendAttempts {
-    fn marks(&self) -> std::sync::MutexGuard<'_, Vec<bool>> {
+    fn marks(&self) -> std::sync::MutexGuard<'_, AttemptMarks> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn mark(&self, left: bool, delivered: bool) {
+        let mut marks = self.marks();
+        marks.left.push(left);
+        marks.delivered.push(delivered);
     }
 
     /// An attempt before the one whose answer the caller reads may have
@@ -933,8 +951,19 @@ impl SendAttempts {
     fn delivered_before_the_last(&self) -> bool {
         let marks = self.marks();
         marks
+            .delivered
             .split_last()
             .is_some_and(|(_, earlier)| earlier.iter().any(|delivered| *delivered))
+    }
+
+    /// The request of an attempt before the one whose answer the caller reads
+    /// left this process.
+    fn left_before_the_last(&self) -> bool {
+        let marks = self.marks();
+        marks
+            .left
+            .split_last()
+            .is_some_and(|(_, earlier)| earlier.iter().any(|left| *left))
     }
 }
 
@@ -1004,15 +1033,21 @@ where
             let answer = attempt.await;
             // A JSON-RPC error comes back as an answer here; the retry layer
             // turns it into `ErrorResp` above this one.
-            let delivered = match &answer {
-                Err(error) => broadcast_may_have_queued(error),
-                Ok(packet) => packet.as_error().is_some_and(|payload| {
-                    broadcast_may_have_queued(&alloy::transports::RpcError::ErrorResp(
-                        payload.clone(),
-                    ))
-                }),
+            let (left, delivered) = match &answer {
+                Err(error) => (
+                    !send_proved_unsent(error),
+                    resent_attempt_may_have_delivered(error),
+                ),
+                Ok(packet) => (
+                    true,
+                    packet.as_error().is_none_or(|payload| {
+                        resent_attempt_may_have_delivered(&alloy::transports::RpcError::ErrorResp(
+                            payload.clone(),
+                        ))
+                    }),
+                ),
             };
-            attempts.marks().push(delivered);
+            attempts.mark(left, delivered);
             answer
         })
     }
@@ -1593,9 +1628,12 @@ impl EvmProvider {
                     // is a transaction a node may hold.
                     let delivered_earlier = attempts.delivered_before_the_last();
                     // `broadcast` is set exactly when this attempt handed its
-                    // bytes over, which is when the witness counted it.
+                    // bytes over, which is when the witness counted it. It
+                    // stops counting only when no request of it left this
+                    // process: no answer, a node's refusal included, proves
+                    // that no node holds the transaction.
                     if let (Some(witness), Some(_)) = (&witness, broadcast) {
-                        if !delivered_earlier && send_proved_unsent(&e) {
+                        if !attempts.left_before_the_last() && send_proved_unsent(&e) {
                             witness.proved_unsent();
                         }
                     }
@@ -1795,19 +1833,18 @@ pub(crate) fn is_pre_broadcast_rejection(error: &str) -> bool {
 }
 
 /// Whether a failed `eth_sendRawTransaction` proves that no node took its
-/// transaction: the request never left this process (a refused connection, a
-/// request that could not be built or serialized), or a node answered with a
-/// refusal [`is_pre_broadcast_rejection`] reads as a verdict on the
-/// transaction and not as a sign the node holds it.
+/// transaction: its request never left this process (a refused connection, a
+/// request that could not be built or serialized).
 ///
-/// What [`BroadcastWitness`] stops counting. Everything else may have left: a
-/// nonce error (the node may hold the transaction under that nonce, and a load
-/// balancer can answer from a node that is behind the one that took it), a
-/// lost or garbled answer, a timeout, an internal error.
+/// What [`BroadcastWitness`] stops counting. Every answer may hide a node
+/// that took the bytes, a refusal too: behind a load balancer it can be the
+/// refusal of one node while another took them, and a nonce error can come
+/// from a node that holds the transaction under that nonce or from one behind
+/// the node that took it.
 pub(crate) fn send_proved_unsent(error: &alloy::transports::TransportError) -> bool {
     use alloy::transports::{RpcError, TransportErrorKind};
 
-    let never_left = match error {
+    match error {
         RpcError::Transport(TransportErrorKind::Custom(inner)) => inner
             .downcast_ref::<reqwest::Error>()
             .is_some_and(|e| e.is_connect() || e.is_builder()),
@@ -1815,9 +1852,65 @@ pub(crate) fn send_proved_unsent(error: &alloy::transports::TransportError) -> b
             true
         }
         _ => false,
-    };
-    never_left
-        || (!broadcast_may_have_queued(error) && is_pre_broadcast_rejection(&format!("{error:?}")))
+    }
+}
+
+/// Whether an attempt inside one send, which the transport then sent again,
+/// may have delivered the bytes to a node: its request left this process
+/// ([`send_proved_unsent`]) and its answer was not a provider's rate limit
+/// ([`is_rate_limit`]).
+///
+/// Read for the attempts before the last, the ones the transport sent again:
+/// what each of them answered was a reason to try again, not a verdict on the
+/// transaction, and a gateway gives such an answer (a 503, a JSON-RPC error of
+/// its own) after a node behind it took the bytes. The last attempt is judged
+/// on its own error ([`broadcast_may_have_queued`]).
+fn resent_attempt_may_have_delivered(error: &alloy::transports::TransportError) -> bool {
+    !send_proved_unsent(error) && !is_rate_limit(error)
+}
+
+/// Whether an answer is a provider's rate limit, which turns the request away
+/// before any node sees it: HTTP 429, or a JSON-RPC error that alloy's retry
+/// layer reads as one (alloy-json-rpc 1.7.3, `ErrorPayload::is_retry_err`:
+/// the codes `429`, `-32005` and `1008`, and the providers' rate-limit
+/// messages). Its other passing answers (`-32055`, `header not found`, an
+/// HTTP 503 whatever its body) are not: a gateway gives them after a node took
+/// the bytes too.
+fn is_rate_limit(error: &alloy::transports::TransportError) -> bool {
+    use alloy::transports::{RpcError, TransportErrorKind};
+
+    fn limited(code: i64, message: &str) -> bool {
+        let message = message.to_ascii_lowercase();
+        matches!(code, 429 | -32005 | 1008)
+            || [
+                "rate limit",
+                "rate exceeded",
+                "too many requests",
+                "credits limited",
+                "request limit",
+                "maximum number of concurrent requests",
+            ]
+            .iter()
+            .any(|phrase| message.contains(phrase))
+    }
+
+    match error {
+        RpcError::Transport(TransportErrorKind::HttpError(http)) => http.status == 429,
+        RpcError::Transport(TransportErrorKind::Custom(inner)) => {
+            inner.to_string().contains("429 Too Many Requests")
+        }
+        RpcError::ErrorResp(payload) => limited(payload.code, &payload.message),
+        RpcError::DeserError { text, .. } => serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .is_some_and(|value| {
+                let payload = value.get("error").unwrap_or(&value);
+                let code = payload.get("code").and_then(serde_json::Value::as_i64);
+                let message = payload.get("message").and_then(serde_json::Value::as_str);
+                code.zip(message)
+                    .is_some_and(|(code, message)| limited(code, message))
+            }),
+        _ => false,
+    }
 }
 
 /// Whether a node's refusal says it already holds this exact transaction.

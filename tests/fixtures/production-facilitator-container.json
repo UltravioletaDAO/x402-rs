@@ -1,0 +1,13 @@
+{
+  "rule": "The keys of the facilitator's container definition in production, spelled exactly. terraform/environments/production/tests/ssm_reader.tftest.hcl and production_task_environment.tftest.hcl require the container to carry exactly these. The AWS provider reads a container definition the way Go's encoding/json does, matching keys by Unicode case folding (a key spelled with a long s, U+017F, is read as its plain-s twin), so a key spelled any other way could set what those tests read under its exact name. A key joins this list on purpose, with a review of what it can change: entryPoint, command and environmentFiles can each hand the container variables the tests do not see.",
+  "keys": [
+    "environment",
+    "essential",
+    "healthCheck",
+    "image",
+    "logConfiguration",
+    "name",
+    "portMappings",
+    "secrets"
+  ]
+}

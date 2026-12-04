@@ -37,7 +37,7 @@ use alloy::{hex, sol};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use std::future::{Future, IntoFuture};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{instrument, Instrument};
@@ -728,6 +728,9 @@ impl EvmProvider {
                 INITIAL_BACKOFF_MS,
                 max_cu_per_second,
             ))
+            // Below the retry layer, so it reads every attempt the retry
+            // layer makes, not only the last one's error.
+            .layer(SendAttemptsLayer)
             .http_with_client(http_client, parsed_rpc_url);
 
         // Create nonce manager explicitly so we can store a reference for error handling
@@ -819,6 +822,235 @@ pub struct MetaTransaction {
     /// with on its network (`chain::gas_ceiling`). A field without a default
     /// on purpose: every send names its kind, so none goes out unbounded.
     pub gas_kind: crate::chain::gas_ceiling::GasKind,
+    /// Where the send records what it let out, for a caller that must know
+    /// after a failure whether a transaction may be behind it. `None` for
+    /// every send that does not ask.
+    pub witness: Option<BroadcastWitness>,
+}
+
+/// What one send let out of this process, read by its caller after the send
+/// returns: which of its attempts may have put a transaction in a node's
+/// hands, and whether a receipt came back for the last of them.
+///
+/// An attempt counts from the moment its signed bytes are handed to the
+/// transport, and stops counting only when its request never left this
+/// process ([`send_proved_unsent`]): the connection was refused, or the
+/// request was never built or serialized. Every answer leaves it counted, a
+/// node's refusal too: behind a load balancer the node that refused may not
+/// be the only one that saw the bytes (one that hands a send to several nodes
+/// can answer with the refusal of one while another took them), so no answer
+/// proves that no node holds the transaction. One attempt is one
+/// `eth_sendRawTransaction` call, which the transport may send several times
+/// over ([`SendAttempts`]): the attempt stops counting only when none of
+/// those left this process.
+///
+/// Shared by clone: the caller keeps one handle and the send marks the other.
+/// It is read after the send has returned, so the marks are final by then.
+#[derive(Clone, Debug, Default)]
+pub struct BroadcastWitness(Arc<WitnessMarks>);
+
+#[derive(Debug, Default)]
+struct WitnessMarks {
+    /// The transaction of each attempt that counts, in order.
+    reached: std::sync::Mutex<Vec<(alloy::primitives::TxHash, Network)>>,
+    receipt: AtomicBool,
+}
+
+impl BroadcastWitness {
+    fn reached(&self) -> std::sync::MutexGuard<'_, Vec<(alloy::primitives::TxHash, Network)>> {
+        self.0
+            .reached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// No attempt may have put the transaction in a node's hands: whatever
+    /// the send answered, nothing it signed can be mined.
+    pub fn nothing_left(&self) -> bool {
+        self.reached().is_empty()
+    }
+
+    /// One attempt only may have reached a node, and its receipt was read:
+    /// the send's answer is the chain's verdict on the one transaction it let
+    /// out.
+    pub fn one_transaction_with_receipt(&self) -> bool {
+        self.reached().len() == 1 && self.0.receipt.load(Ordering::Acquire)
+    }
+
+    /// The one transaction the send may have let out, when every attempt that
+    /// counts carried the same bytes: the hash to look up. `None` when none
+    /// counts, and when attempts signed different transactions (a retry after
+    /// a nonce error), since naming one of them would leave the others unread.
+    pub fn the_transaction(&self) -> Option<(alloy::primitives::TxHash, Network)> {
+        let reached = self.reached();
+        let first = *reached.first()?;
+        reached.iter().all(|t| *t == first).then_some(first)
+    }
+
+    /// The attempt about to hand the bytes of `hash` to the transport.
+    fn handing_over(&self, hash: alloy::primitives::TxHash, network: Network) {
+        self.reached().push((hash, network));
+        self.0.receipt.store(false, Ordering::Release);
+    }
+
+    /// The attempt counted by [`Self::handing_over`] proved that no node took
+    /// it.
+    fn proved_unsent(&self) {
+        self.reached().pop();
+    }
+
+    /// A receipt came back for the attempt counted last.
+    fn receipt_read(&self) {
+        self.0.receipt.store(true, Ordering::Release);
+    }
+}
+
+/// What the transport's attempts inside one `eth_sendRawTransaction` call let
+/// out: two marks per attempt, in order.
+///
+/// `RetryBackoffLayer` sends the same request again, up to
+/// `MAX_RATE_LIMIT_RETRIES` more times inside one call, after an HTTP 429 or
+/// 503, or a JSON-RPC error it reads as passing (a rate limit, `-32055`,
+/// `header not found`), and the caller reads only the last attempt's error. Any of those but a rate limit can come from a gateway
+/// whose node already took the transaction: an RPC proxy answers 503 with a
+/// JSON-RPC error of its own when the node it asked took the bytes and its
+/// answer was lost. A later attempt that is refused (a refused connection,
+/// `txpool is full`, a nonce error) proves nothing about the earlier one.
+/// [`SendAttemptsLayer`] marks every attempt below the retry layer: whether its
+/// request left this process ([`send_proved_unsent`]) and whether it may have
+/// delivered the bytes ([`resent_attempt_may_have_delivered`]).
+/// [`EvmProvider::send_transaction_from`] reads the attempts before the last
+/// from these marks, and the last one from its error, judged on its own.
+/// Re-sending the same bytes stays: it cannot sign anything new.
+#[derive(Clone, Debug, Default)]
+struct SendAttempts(Arc<std::sync::Mutex<AttemptMarks>>);
+
+#[derive(Debug, Default)]
+struct AttemptMarks {
+    /// Whether each attempt's request left this process.
+    left: Vec<bool>,
+    /// Whether each attempt may have delivered the bytes to a node.
+    delivered: Vec<bool>,
+}
+
+impl SendAttempts {
+    fn marks(&self) -> std::sync::MutexGuard<'_, AttemptMarks> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn mark(&self, left: bool, delivered: bool) {
+        let mut marks = self.marks();
+        marks.left.push(left);
+        marks.delivered.push(delivered);
+    }
+
+    /// An attempt before the one whose answer the caller reads may have
+    /// delivered the bytes.
+    fn delivered_before_the_last(&self) -> bool {
+        let marks = self.marks();
+        marks
+            .delivered
+            .split_last()
+            .is_some_and(|(_, earlier)| earlier.iter().any(|delivered| *delivered))
+    }
+
+    /// The request of an attempt before the one whose answer the caller reads
+    /// left this process.
+    fn left_before_the_last(&self) -> bool {
+        let marks = self.marks();
+        marks
+            .left
+            .split_last()
+            .is_some_and(|(_, earlier)| earlier.iter().any(|left| *left))
+    }
+}
+
+tokio::task_local! {
+    /// Set by `send_transaction_from` around its `send_raw_transaction`
+    /// calls only, so every request the layer sees inside it is that send.
+    static SEND_ATTEMPTS: SendAttempts;
+}
+
+/// alloy's JSON-RPC response packet, named through the transport future: the
+/// `alloy` facade re-exports `alloy_json_rpc` only under its `json-rpc`
+/// feature, which this crate does not enable.
+type RpcResponsePacket =
+    <<alloy::transports::TransportFut<'static> as Future>::Output as ResultOk>::Ok;
+
+trait ResultOk {
+    type Ok;
+}
+
+impl<T, E> ResultOk for Result<T, E> {
+    type Ok = T;
+}
+
+/// The transport layer below `RetryBackoffLayer` that marks [`SendAttempts`].
+/// A request made outside a send's scope passes through untouched.
+#[derive(Clone, Copy, Debug, Default)]
+struct SendAttemptsLayer;
+
+#[derive(Clone, Debug)]
+struct SendAttemptsService<S>(S);
+
+impl<S> tower::Layer<S> for SendAttemptsLayer {
+    type Service = SendAttemptsService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        SendAttemptsService(inner)
+    }
+}
+
+// Generic over the request so the packet type never has to be named.
+impl<S, Req> tower::Service<Req> for SendAttemptsService<S>
+where
+    S: tower::Service<
+        Req,
+        Response = RpcResponsePacket,
+        Error = alloy::transports::TransportError,
+        Future = alloy::transports::TransportFut<'static>,
+    >,
+{
+    type Response = RpcResponsePacket;
+    type Error = alloy::transports::TransportError;
+    type Future = alloy::transports::TransportFut<'static>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Req) -> Self::Future {
+        let attempt = self.0.call(request);
+        let Ok(attempts) = SEND_ATTEMPTS.try_with(SendAttempts::clone) else {
+            return attempt;
+        };
+        Box::pin(async move {
+            let answer = attempt.await;
+            // A JSON-RPC error comes back as an answer here; the retry layer
+            // turns it into `ErrorResp` above this one.
+            let (left, delivered) = match &answer {
+                Err(error) => (
+                    !send_proved_unsent(error),
+                    resent_attempt_may_have_delivered(error),
+                ),
+                Ok(packet) => (
+                    true,
+                    packet.as_error().is_none_or(|payload| {
+                        resent_attempt_may_have_delivered(&alloy::transports::RpcError::ErrorResp(
+                            payload.clone(),
+                        ))
+                    }),
+                ),
+            };
+            attempts.mark(left, delivered);
+            answer
+        })
+    }
 }
 
 impl MetaEvmProvider for EvmProvider {
@@ -1003,6 +1235,7 @@ impl EvmProvider {
         let confirmations = tx.confirmations;
         let authorization_list = tx.authorization_list;
         let gas_kind = tx.gas_kind;
+        let witness = tx.witness;
         // The most gas this transaction may be sent with.
         let ceiling = crate::chain::gas_ceiling::ceiling(self.chain.network, gas_kind);
 
@@ -1232,6 +1465,8 @@ impl EvmProvider {
             // the caller gets this hash to look up instead of an invitation to
             // retry.
             let mut broadcast: Option<alloy::primitives::TxHash> = None;
+            // What the transport's own attempts inside this one send let out.
+            let attempts = SendAttempts::default();
             let send_outcome = if crate::receipts::active() {
                 use alloy::eips::Encodable2718;
                 let filled = self.inner.fill(txr).await.map_err(|_| FacilitatorLocalError::ContractCall("receipt transaction preparation failed".into()))?;
@@ -1245,7 +1480,12 @@ impl EvmProvider {
                 // receipt admission, whatever the node answers.
                 crate::receipts::sending();
                 broadcast = Some(hash);
-                self.inner.send_raw_transaction(&signed).await
+                if let Some(witness) = &witness {
+                    witness.handing_over(hash, self.chain.network);
+                }
+                SEND_ATTEMPTS
+                    .scope(attempts.clone(), self.inner.send_raw_transaction(&signed))
+                    .await
             } else {
                 use alloy::eips::Encodable2718;
                 crate::receipts::sending();
@@ -1258,8 +1498,14 @@ impl EvmProvider {
                     Ok(filled) => match filled.as_envelope() {
                         Some(envelope) => {
                             let signed = envelope.encoded_2718();
-                            broadcast = Some(alloy::primitives::keccak256(&signed));
-                            self.inner.send_raw_transaction(&signed).await
+                            let hash = alloy::primitives::keccak256(&signed);
+                            broadcast = Some(hash);
+                            if let Some(witness) = &witness {
+                                witness.handing_over(hash, self.chain.network);
+                            }
+                            SEND_ATTEMPTS
+                                .scope(attempts.clone(), self.inner.send_raw_transaction(&signed))
+                                .await
                         }
                         None => {
                             return Err(FacilitatorLocalError::ContractCall(
@@ -1324,7 +1570,11 @@ impl EvmProvider {
                         .with_required_confirmations(confirmations)
                         .with_timeout(Some(timeout));
 
-                    return match watcher.get_receipt().await {
+                    let receipt = watcher.get_receipt().await;
+                    if let (Some(witness), Ok(_)) = (&witness, &receipt) {
+                        witness.receipt_read();
+                    }
+                    return match receipt {
                         // A mined transaction is not a successful one. Without
                         // this check a reverted release/refundInEscrow came back
                         // as a receipt with a real hash and was reported to the
@@ -1371,20 +1621,37 @@ impl EvmProvider {
                 }
                 Err(e) => {
                     let error_str = format!("{e:?}");
+                    // `e` is the error of the transport's last attempt at this
+                    // send. When an attempt before it may have delivered the
+                    // bytes (`SendAttempts`), nothing `e` says can prove that
+                    // they never left: a 503 followed by a refused connection
+                    // is a transaction a node may hold.
+                    let delivered_earlier = attempts.delivered_before_the_last();
+                    // `broadcast` is set exactly when this attempt handed its
+                    // bytes over, which is when the witness counted it. It
+                    // stops counting only when no request of it left this
+                    // process: no answer, a node's refusal included, proves
+                    // that no node holds the transaction.
+                    if let (Some(witness), Some(_)) = (&witness, broadcast) {
+                        if !attempts.left_before_the_last() && send_proved_unsent(&e) {
+                            witness.proved_unsent();
+                        }
+                    }
 
                     // A transaction the node refused before it ever entered the
                     // mempool consumed no nonce on-chain, so hand ours back
                     // instead of leaving a gap the whole signer queues behind.
-                    // Anything ambiguous keeps the conservative reset.
+                    // Anything ambiguous keeps the conservative reset, and so
+                    // does a refusal after an attempt that may have delivered.
                     match (reserved_nonce, is_pre_broadcast_rejection(&error_str)) {
-                        (Some(nonce), true) => {
+                        (Some(nonce), true) if !delivered_earlier => {
                             self.nonce_manager.release_nonce(from_address, nonce).await
                         }
                         // `nonce too high` is the one failure that tells us the
                         // chain is BEHIND our counter, so the high-water mark is
                         // what is wrong and must go. Anything else keeps the
                         // conservative reset that preserves it.
-                        _ if is_nonce_too_high(&error_str) => {
+                        _ if is_nonce_too_high(&error_str) && !delivered_earlier => {
                             self.nonce_manager.resync_to_chain(from_address).await
                         }
                         _ => self.nonce_manager.reset_nonce(from_address).await,
@@ -1395,13 +1662,20 @@ impl EvmProvider {
                     // error, an answer that would not parse, or the node saying
                     // it already holds them. Any of those can end mined, so this
                     // is not retried here and not advertised as retryable to the
-                    // caller, who gets the hash to look up instead.
-                    if let Some(hash) = broadcast.filter(|_| broadcast_may_have_queued(&e)) {
+                    // caller, who gets the hash to look up instead. So is an
+                    // answer after an earlier transport attempt that may have
+                    // delivered the same bytes, whatever that answer says, and
+                    // the nonce retry below never signs another transaction
+                    // for it.
+                    if let Some(hash) =
+                        broadcast.filter(|_| delivered_earlier || broadcast_may_have_queued(&e))
+                    {
                         tracing::error!(
                             tx_hash = %hash,
                             %from_address,
                             network = %self.chain.network,
                             error = %crate::redact::scrub_urls(&error_str),
+                            earlier_attempt_may_have_delivered = delivered_earlier,
                             "Broadcast outcome unknown; the transaction may be in a mempool"
                         );
                         return Err(FacilitatorLocalError::SettlementUnconfirmed(
@@ -1556,6 +1830,87 @@ pub(crate) fn is_pre_broadcast_rejection(error: &str) -> bool {
         || lower.contains("insufficient funds")
         || lower.contains("max fee per gas less than block base fee")
         || is_mempool_full(&lower)
+}
+
+/// Whether a failed `eth_sendRawTransaction` proves that no node took its
+/// transaction: its request never left this process (a refused connection, a
+/// request that could not be built or serialized).
+///
+/// What [`BroadcastWitness`] stops counting. Every answer may hide a node
+/// that took the bytes, a refusal too: behind a load balancer it can be the
+/// refusal of one node while another took them, and a nonce error can come
+/// from a node that holds the transaction under that nonce or from one behind
+/// the node that took it.
+pub(crate) fn send_proved_unsent(error: &alloy::transports::TransportError) -> bool {
+    use alloy::transports::{RpcError, TransportErrorKind};
+
+    match error {
+        RpcError::Transport(TransportErrorKind::Custom(inner)) => inner
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_connect() || e.is_builder()),
+        RpcError::SerError(_) | RpcError::UnsupportedFeature(_) | RpcError::LocalUsageError(_) => {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether an attempt inside one send, which the transport then sent again,
+/// may have delivered the bytes to a node: its request left this process
+/// ([`send_proved_unsent`]) and its answer was not a provider's rate limit
+/// ([`is_rate_limit`]).
+///
+/// Read for the attempts before the last, the ones the transport sent again:
+/// what each of them answered was a reason to try again, not a verdict on the
+/// transaction, and a gateway gives such an answer (a 503, a JSON-RPC error of
+/// its own) after a node behind it took the bytes. The last attempt is judged
+/// on its own error ([`broadcast_may_have_queued`]).
+fn resent_attempt_may_have_delivered(error: &alloy::transports::TransportError) -> bool {
+    !send_proved_unsent(error) && !is_rate_limit(error)
+}
+
+/// Whether an answer is a provider's rate limit, which turns the request away
+/// before any node sees it: HTTP 429, or a JSON-RPC error that alloy's retry
+/// layer reads as one (alloy-json-rpc 1.7.3, `ErrorPayload::is_retry_err`:
+/// the codes `429`, `-32005` and `1008`, and the providers' rate-limit
+/// messages). Its other passing answers (`-32055`, `header not found`, an
+/// HTTP 503 whatever its body) are not: a gateway gives them after a node took
+/// the bytes too.
+fn is_rate_limit(error: &alloy::transports::TransportError) -> bool {
+    use alloy::transports::{RpcError, TransportErrorKind};
+
+    fn limited(code: i64, message: &str) -> bool {
+        let message = message.to_ascii_lowercase();
+        matches!(code, 429 | -32005 | 1008)
+            || [
+                "rate limit",
+                "rate exceeded",
+                "too many requests",
+                "credits limited",
+                "request limit",
+                "maximum number of concurrent requests",
+            ]
+            .iter()
+            .any(|phrase| message.contains(phrase))
+    }
+
+    match error {
+        RpcError::Transport(TransportErrorKind::HttpError(http)) => http.status == 429,
+        RpcError::Transport(TransportErrorKind::Custom(inner)) => {
+            inner.to_string().contains("429 Too Many Requests")
+        }
+        RpcError::ErrorResp(payload) => limited(payload.code, &payload.message),
+        RpcError::DeserError { text, .. } => serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .is_some_and(|value| {
+                let payload = value.get("error").unwrap_or(&value);
+                let code = payload.get("code").and_then(serde_json::Value::as_i64);
+                let message = payload.get("message").and_then(serde_json::Value::as_str);
+                code.zip(message)
+                    .is_some_and(|(code, message)| limited(code, message))
+            }),
+        _ => false,
+    }
 }
 
 /// Whether a node's refusal says it already holds this exact transaction.
@@ -2001,6 +2356,7 @@ where
                     if is_contract_deployed {
                         // transferWithAuthorization with v,r,s signature (PYUSD)
                         self.send_transaction(MetaTransaction {
+                            witness: None,
                             authorization_list: None,
                             gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
                             to: transfer_call.tx.target(),
@@ -2039,6 +2395,7 @@ where
                             calls: vec![deployment_call, transfer_with_authorization_call],
                         };
                         self.send_transaction(MetaTransaction {
+                            witness: None,
                             authorization_list: None,
                             gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettleDeploy,
                             to: MULTICALL3_ADDRESS,
@@ -2068,6 +2425,7 @@ where
                     if is_contract_deployed {
                         // transferWithAuthorization with inner signature
                         self.send_transaction(MetaTransaction {
+                            witness: None,
                             authorization_list: None,
                             gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
                             to: transfer_call.tx.target(),
@@ -2104,6 +2462,7 @@ where
                             calls: vec![deployment_call, transfer_with_authorization_call],
                         };
                         self.send_transaction(MetaTransaction {
+                            witness: None,
                             authorization_list: None,
                             gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettleDeploy,
                             to: MULTICALL3_ADDRESS,
@@ -2134,6 +2493,7 @@ where
                         transferWithAuthorization_1(&contract, &payment, eip1271_signature).await?;
                     // transferWithAuthorization with v,r,s signature for PYUSD
                     self.send_transaction(MetaTransaction {
+                        witness: None,
                         authorization_list: None,
                         gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
                         to: transfer_call.tx.target(),
@@ -2161,6 +2521,7 @@ where
                         transferWithAuthorization_0(&contract, &payment, eip1271_signature).await?;
                     // transferWithAuthorization with eip1271 signature
                     self.send_transaction(MetaTransaction {
+                        witness: None,
                         authorization_list: None,
                         gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
                         to: transfer_call.tx.target(),
@@ -5061,6 +5422,7 @@ mod settlement_unconfirmed_tests {
         let started = std::time::Instant::now();
         let result = provider
             .send_transaction(MetaTransaction {
+                witness: None,
                 authorization_list: None,
                 gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
                 to: address!("0000000000000000000000000000000000000001"),
@@ -5098,6 +5460,7 @@ mod settlement_unconfirmed_tests {
 
     fn meta_transaction() -> MetaTransaction {
         MetaTransaction {
+            witness: None,
             authorization_list: None,
             gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
             to: address!("0000000000000000000000000000000000000001"),
@@ -5586,6 +5949,7 @@ mod broadcast_outcome_tests {
 
     fn meta_transaction() -> MetaTransaction {
         MetaTransaction {
+            witness: None,
             authorization_list: None,
             gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
             to: address!("0000000000000000000000000000000000000001"),
@@ -8446,6 +8810,7 @@ mod gas_ceiling_send_tests {
     /// A send of [`CALL`] that `kind` names, carrying `authorization_list`.
     fn meta(kind: &str, authorization_list: Option<Vec<SignedAuthorization>>) -> MetaTransaction {
         MetaTransaction {
+            witness: None,
             to: address!("0x00000000000000000000000000000000000c0de0"),
             calldata: Bytes::from_static(&CALL),
             confirmations: 1,

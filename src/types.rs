@@ -2489,6 +2489,19 @@ pub struct EscrowSupportedInfo {
     /// exactly when `lifecycleSigners` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle_signers_version: Option<u32>,
+    /// `extra.lifecycleEnforced`: whether this facilitator refuses a
+    /// `release` or `refundInEscrow` of this kind's operator without an
+    /// accepted lifecycle order, as it runs now: `true` for every operator
+    /// under `escrowLifecycleAuth: enforce`, for the operators the table
+    /// enforces (`OperatorAddresses::lifecycle_enforced_set`) under `log`,
+    /// for none under `off` (`lifecycle_auth::effective_mode`). Only on the
+    /// x402r (EVM) `escrow` kinds, and there always.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_enforced: Option<bool>,
+    /// `extra.lifecycleEnforcedVersion`: `LIFECYCLE_ENFORCED_VERSION`, present
+    /// exactly when `lifecycleEnforced` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_enforced_version: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

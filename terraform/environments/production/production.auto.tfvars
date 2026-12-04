@@ -115,7 +115,8 @@ quicknode_secret_name = "facilitator-quicknode-base-rpc"
 # Escrow lifecycle orders (release / refundInEscrow on POST /settle).
 # off -> log on 2026-09-05: verify-and-report only, nothing is rejected yet.
 # See var.escrow_lifecycle_auth before touching this: "enforce" cuts off every
-# caller that does not sign, and today that is all of Execution Market.
+# caller of every operator that does not sign. To require signed orders for one
+# operator, enforce it in OperatorAddresses (lifecycle_enforced) instead.
 escrow_lifecycle_auth = "log"
 
 # CloudWatch

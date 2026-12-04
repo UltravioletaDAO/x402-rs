@@ -87,13 +87,8 @@ pub(crate) async fn production_supported() -> ProductionSupported {
         }
     }
     for network in [Network::Hedera, Network::HederaTestnet] {
-        let suffix = if network.is_testnet() {
-            "TESTNET"
-        } else {
-            "MAINNET"
-        };
         let admissions = crate::chain::hedera::admissions_enabled(
-            task.get(&format!("HEDERA_ADMISSIONS_ENABLED_{suffix}"))
+            task.get(&crate::chain::hedera::admissions_variable(network))
                 .as_deref(),
         );
         if let Some(NetworkProvider::Hedera(provider)) = map.remove(&network) {

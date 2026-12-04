@@ -34,11 +34,11 @@ two mean "nothing was sent".
 
 | Answer | Where it comes from |
 |---|---|
-| `502` `settlement_unconfirmed` + `transaction` + `paymentId` | The transaction was sent and no verdict came back: the receipt or confirmation did not arrive, the node's answer to the send was lost (a timeout, a dropped connection, a gateway error, an answer that does not parse), or the node says it already holds or already processed the transaction. Every network family, with the hash in its own chain's encoding. On native Hedera only the settle that co-signed or sent the transaction answers this; another settle of the same transaction gets `transaction_already_submitted`. There, the window to wait out is the signed transaction's validity window (`validStart` plus its valid duration). |
+| `502` `settlement_unconfirmed` + `transaction` + `paymentId` | The transaction was sent and no verdict came back: the receipt or confirmation did not arrive, the node's answer to the send was lost (a timeout, a dropped connection, a gateway error, an answer that does not parse, a gateway error on one attempt (an HTTP `503` whatever its body, or a gateway's own JSON-RPC error) followed by a refusal of the transport's re-send of the same bytes), or the node says it already holds or already processed the transaction. Every network family, with the hash in its own chain's encoding. On native Hedera only the settle that co-signed or sent the transaction answers this; another settle of the same transaction gets `transaction_already_submitted`. There, the window to wait out is the signed transaction's validity window (`validStart` plus its valid duration). |
 | `502` `settlement_unconfirmed` + the sweep's signature | Solana settlement account (`settleSecretKey`): the sweep of the deposit to `payTo` was sent and no verdict came back. The deposit is already recorded as used, so resending the same payload does not sweep again: look the sweep up. |
 | `502` `broadcast_uncertain (ref: …)` | EVM: the send was refused on nonce grounds after the signer's transaction count moved, or the count could not be read. No hash can be attributed to this payment. |
 | `502` `receipt_pending (ref: …)` | Broadcast succeeded and the receipt has not arrived, where no hash survives to be named. |
-| `502` `success: false`, `error: settlement_unconfirmed` or `broadcast_uncertain` | The `upto`, `escrow` and `refund` routes, same causes, same fields. |
+| `502` `success: false`, `error: settlement_unconfirmed` or `broadcast_uncertain` | The `upto`, `escrow` and `refund` routes, same causes, same fields. An escrow `release` or `refundInEscrow` also answers `broadcast_uncertain` when the node refused a request of its send that had left the facilitator (`txpool is full`, a signer short of gas, `transaction underpriced`): behind a load balancer another node may hold the transaction. Its lifecycle order stays spent: sign a new one to try again. |
 | `502` `success: false`, `retryable: false` | `fhe-transfer`: the FHE facilitator settles on its own side, and its answer did not come back cleanly. |
 | `502` `reason: forward_unconfirmed` | A task that does not hold the EVM signer forwarded the settle to the one that does, and the answer was lost after it was sent. |
 | `502` `receipt_response_unreadable`, or any failure carrying a `receipt` with `status: unknown` | The receipt rail (the networks `GET /receipts` lists): a failure after the send latched or its bytes were prepared. The body carries the prepared `transaction` and its `paymentId`. |
@@ -48,7 +48,7 @@ two mean "nothing was sent".
 | Answer | Meaning |
 |---|---|
 | `502` `upstream_rpc_unavailable (ref: …)` + `Retry-After: 30` | The node could not answer before anything was sent. |
-| `502` `upstream_nonce_or_mempool (ref: …)` + `Retry-After: 30` | The node refused on nonce or mempool grounds; the transaction never queued. |
+| `502` `upstream_nonce_or_mempool (ref: …)` + `Retry-After: 30` | The node refused on nonce or mempool grounds; the transaction never queued. Not an escrow `release` or `refundInEscrow`, which answers `broadcast_uncertain` (above). |
 | `503` `upstream_rate_limited (ref: …)` + `Retry-After: 60` | The RPC provider is rate limiting the facilitator. |
 | `503` `facilitator_signer_unfunded (ref: …)` + `Retry-After` ≈ 300 | The facilitator's signer cannot pay gas on this network. |
 | `503` `writer_lease_unavailable` or `reason: forward_failed` + `Retry-After: 5` | This task may not sign, and the task that may was not reached. |

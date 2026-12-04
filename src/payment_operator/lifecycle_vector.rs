@@ -32,7 +32,7 @@ pub(crate) const FIXTURE: &str =
 /// compares the same digest of its copy. Regenerating the vector on purpose
 /// changes this constant with it.
 pub(crate) const FIXTURE_SHA256: &str =
-    "cf517db9f5740b0c92b2532d1e2825e134bb9fbfdf8cac4b6df328aab2a447d3";
+    "e4cd2528b479234a557d4784abc5294098a2ef864407d7449dcd1f2e899878e7";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

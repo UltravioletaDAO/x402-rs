@@ -37,7 +37,7 @@ use alloy::{hex, sol};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use std::future::{Future, IntoFuture};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{instrument, Instrument};
@@ -819,6 +819,65 @@ pub struct MetaTransaction {
     /// with on its network (`chain::gas_ceiling`). A field without a default
     /// on purpose: every send names its kind, so none goes out unbounded.
     pub gas_kind: crate::chain::gas_ceiling::GasKind,
+    /// Where the send records what it let out, for a caller that must know
+    /// after a failure whether a transaction may be behind it. `None` for
+    /// every send that does not ask.
+    pub witness: Option<BroadcastWitness>,
+}
+
+/// What one send let out of this process, read by its caller after the send
+/// returns: how many of its attempts may have put the transaction in a node's
+/// hands, and whether a receipt came back for the last of them.
+///
+/// An attempt counts from the moment its signed bytes are handed to the
+/// transport, and stops counting only when the answer proves no node took
+/// them ([`send_proved_unsent`]): the request never left this process, or a
+/// node refused the transaction on grounds that leave it out of every pool.
+/// A nonce error counts (the node may hold the transaction under that
+/// nonce), and so does any answer that is not a refusal: a lost or garbled
+/// answer, a timeout, an internal error.
+///
+/// Shared by clone: the caller keeps one handle and the send marks the other.
+/// It is read after the send has returned, so the counts are final by then.
+#[derive(Clone, Debug, Default)]
+pub struct BroadcastWitness(Arc<WitnessMarks>);
+
+#[derive(Debug, Default)]
+struct WitnessMarks {
+    reached: AtomicU32,
+    receipt: AtomicBool,
+}
+
+impl BroadcastWitness {
+    /// No attempt may have put the transaction in a node's hands: whatever
+    /// the send answered, nothing it signed can be mined.
+    pub fn nothing_left(&self) -> bool {
+        self.0.reached.load(Ordering::Acquire) == 0
+    }
+
+    /// One attempt only may have reached a node, and its receipt was read:
+    /// the send's answer is the chain's verdict on the one transaction it let
+    /// out.
+    pub fn one_transaction_with_receipt(&self) -> bool {
+        self.0.reached.load(Ordering::Acquire) == 1 && self.0.receipt.load(Ordering::Acquire)
+    }
+
+    /// The attempt about to hand its bytes to the transport.
+    fn handing_over(&self) {
+        self.0.reached.fetch_add(1, Ordering::AcqRel);
+        self.0.receipt.store(false, Ordering::Release);
+    }
+
+    /// The attempt counted by [`Self::handing_over`] proved that no node took
+    /// it.
+    fn proved_unsent(&self) {
+        self.0.reached.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// A receipt came back for the attempt counted last.
+    fn receipt_read(&self) {
+        self.0.receipt.store(true, Ordering::Release);
+    }
 }
 
 impl MetaEvmProvider for EvmProvider {
@@ -1003,6 +1062,7 @@ impl EvmProvider {
         let confirmations = tx.confirmations;
         let authorization_list = tx.authorization_list;
         let gas_kind = tx.gas_kind;
+        let witness = tx.witness;
         // The most gas this transaction may be sent with.
         let ceiling = crate::chain::gas_ceiling::ceiling(self.chain.network, gas_kind);
 
@@ -1245,6 +1305,9 @@ impl EvmProvider {
                 // receipt admission, whatever the node answers.
                 crate::receipts::sending();
                 broadcast = Some(hash);
+                if let Some(witness) = &witness {
+                    witness.handing_over();
+                }
                 self.inner.send_raw_transaction(&signed).await
             } else {
                 use alloy::eips::Encodable2718;
@@ -1259,6 +1322,9 @@ impl EvmProvider {
                         Some(envelope) => {
                             let signed = envelope.encoded_2718();
                             broadcast = Some(alloy::primitives::keccak256(&signed));
+                            if let Some(witness) = &witness {
+                                witness.handing_over();
+                            }
                             self.inner.send_raw_transaction(&signed).await
                         }
                         None => {
@@ -1324,7 +1390,11 @@ impl EvmProvider {
                         .with_required_confirmations(confirmations)
                         .with_timeout(Some(timeout));
 
-                    return match watcher.get_receipt().await {
+                    let receipt = watcher.get_receipt().await;
+                    if let (Some(witness), Ok(_)) = (&witness, &receipt) {
+                        witness.receipt_read();
+                    }
+                    return match receipt {
                         // A mined transaction is not a successful one. Without
                         // this check a reverted release/refundInEscrow came back
                         // as a receipt with a real hash and was reported to the
@@ -1371,6 +1441,13 @@ impl EvmProvider {
                 }
                 Err(e) => {
                     let error_str = format!("{e:?}");
+                    // `broadcast` is set exactly when this attempt handed its
+                    // bytes over, which is when the witness counted it.
+                    if let (Some(witness), Some(_)) = (&witness, broadcast) {
+                        if send_proved_unsent(&e) {
+                            witness.proved_unsent();
+                        }
+                    }
 
                     // A transaction the node refused before it ever entered the
                     // mempool consumed no nonce on-chain, so hand ours back
@@ -1556,6 +1633,32 @@ pub(crate) fn is_pre_broadcast_rejection(error: &str) -> bool {
         || lower.contains("insufficient funds")
         || lower.contains("max fee per gas less than block base fee")
         || is_mempool_full(&lower)
+}
+
+/// Whether a failed `eth_sendRawTransaction` proves that no node took its
+/// transaction: the request never left this process (a refused connection, a
+/// request that could not be built or serialized), or a node answered with a
+/// refusal [`is_pre_broadcast_rejection`] reads as a verdict on the
+/// transaction and not as a sign the node holds it.
+///
+/// What [`BroadcastWitness`] stops counting. Everything else may have left: a
+/// nonce error (the node may hold the transaction under that nonce, and a load
+/// balancer can answer from a node that is behind the one that took it), a
+/// lost or garbled answer, a timeout, an internal error.
+pub(crate) fn send_proved_unsent(error: &alloy::transports::TransportError) -> bool {
+    use alloy::transports::{RpcError, TransportErrorKind};
+
+    let never_left = match error {
+        RpcError::Transport(TransportErrorKind::Custom(inner)) => inner
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_connect() || e.is_builder()),
+        RpcError::SerError(_) | RpcError::UnsupportedFeature(_) | RpcError::LocalUsageError(_) => {
+            true
+        }
+        _ => false,
+    };
+    never_left
+        || (!broadcast_may_have_queued(error) && is_pre_broadcast_rejection(&format!("{error:?}")))
 }
 
 /// Whether a node's refusal says it already holds this exact transaction.
@@ -2001,6 +2104,7 @@ where
                     if is_contract_deployed {
                         // transferWithAuthorization with v,r,s signature (PYUSD)
                         self.send_transaction(MetaTransaction {
+                            witness: None,
                             authorization_list: None,
                             gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
                             to: transfer_call.tx.target(),
@@ -2039,6 +2143,7 @@ where
                             calls: vec![deployment_call, transfer_with_authorization_call],
                         };
                         self.send_transaction(MetaTransaction {
+                            witness: None,
                             authorization_list: None,
                             gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettleDeploy,
                             to: MULTICALL3_ADDRESS,
@@ -2068,6 +2173,7 @@ where
                     if is_contract_deployed {
                         // transferWithAuthorization with inner signature
                         self.send_transaction(MetaTransaction {
+                            witness: None,
                             authorization_list: None,
                             gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
                             to: transfer_call.tx.target(),
@@ -2104,6 +2210,7 @@ where
                             calls: vec![deployment_call, transfer_with_authorization_call],
                         };
                         self.send_transaction(MetaTransaction {
+                            witness: None,
                             authorization_list: None,
                             gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettleDeploy,
                             to: MULTICALL3_ADDRESS,
@@ -2134,6 +2241,7 @@ where
                         transferWithAuthorization_1(&contract, &payment, eip1271_signature).await?;
                     // transferWithAuthorization with v,r,s signature for PYUSD
                     self.send_transaction(MetaTransaction {
+                        witness: None,
                         authorization_list: None,
                         gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
                         to: transfer_call.tx.target(),
@@ -2161,6 +2269,7 @@ where
                         transferWithAuthorization_0(&contract, &payment, eip1271_signature).await?;
                     // transferWithAuthorization with eip1271 signature
                     self.send_transaction(MetaTransaction {
+                        witness: None,
                         authorization_list: None,
                         gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
                         to: transfer_call.tx.target(),
@@ -5061,6 +5170,7 @@ mod settlement_unconfirmed_tests {
         let started = std::time::Instant::now();
         let result = provider
             .send_transaction(MetaTransaction {
+                witness: None,
                 authorization_list: None,
                 gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
                 to: address!("0000000000000000000000000000000000000001"),
@@ -5098,6 +5208,7 @@ mod settlement_unconfirmed_tests {
 
     fn meta_transaction() -> MetaTransaction {
         MetaTransaction {
+            witness: None,
             authorization_list: None,
             gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
             to: address!("0000000000000000000000000000000000000001"),
@@ -5586,6 +5697,7 @@ mod broadcast_outcome_tests {
 
     fn meta_transaction() -> MetaTransaction {
         MetaTransaction {
+            witness: None,
             authorization_list: None,
             gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
             to: address!("0000000000000000000000000000000000000001"),
@@ -8446,6 +8558,7 @@ mod gas_ceiling_send_tests {
     /// A send of [`CALL`] that `kind` names, carrying `authorization_list`.
     fn meta(kind: &str, authorization_list: Option<Vec<SignedAuthorization>>) -> MetaTransaction {
         MetaTransaction {
+            witness: None,
             to: address!("0x00000000000000000000000000000000000c0de0"),
             calldata: Bytes::from_static(&CALL),
             confirmations: 1,

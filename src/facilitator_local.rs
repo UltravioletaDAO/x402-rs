@@ -1786,13 +1786,6 @@ mod escrow_supported_tests {
         )
     }
 
-    /// The contract of the lifecycle signer announcement, held to the shared
-    /// policy vector: for each of its tables, every `escrow` kind of a
-    /// network, under both of its names, announces exactly that network's
-    /// declared signers -- the JSON the vector states, byte for byte, and the
-    /// map the lifecycle gate reads (`lifecycle_signer_map`) -- with version
-    /// 1; a network with none announces `{}`; no other scheme carries either
-    /// field. An announcement that differs from the table goes red here.
     /// `extra.lifecycleEnforced` is the enforced column under the global mode,
     /// as the shared vector states it, on every escrow kind, with its version;
     /// no other kind carries it. A kind that announced something the gate
@@ -1815,7 +1808,9 @@ mod escrow_supported_tests {
                     other => panic!("mode {other}"),
                 };
                 let kinds =
-                    escrow_supported_kinds_from(v.table_enforcing("empty", table), mode, |_, _| true);
+                    escrow_supported_kinds_from(v.table_enforcing("empty", table), mode, |_, _| {
+                        true
+                    });
                 for (caip2, operators) in by_network {
                     for (operator, enforced) in operators {
                         let escrow = kinds
@@ -1823,7 +1818,11 @@ mod escrow_supported_tests {
                             .filter(|k| k.scheme == Scheme::Escrow && k.network == *caip2)
                             .filter_map(|k| k.extra.as_ref()?.escrow.as_ref())
                             .find(|e| e.operator_address.0 == *operator)
-                            .unwrap_or_else(|| panic!("{table}/{mode_name}: no escrow kind for {operator} on {caip2}"));
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "{table}/{mode_name}: no escrow kind for {operator} on {caip2}"
+                                )
+                            });
                         assert_eq!(
                             escrow.lifecycle_enforced,
                             Some(*enforced),
@@ -1847,6 +1846,13 @@ mod escrow_supported_tests {
         }
     }
 
+    /// The contract of the lifecycle signer announcement, held to the shared
+    /// policy vector: for each of its tables, every `escrow` kind of a
+    /// network, under both of its names, announces exactly that network's
+    /// declared signers -- the JSON the vector states, byte for byte, and the
+    /// map the lifecycle gate reads (`lifecycle_signer_map`) -- with version
+    /// 1; a network with none announces `{}`; no other scheme carries either
+    /// field. An announcement that differs from the table goes red here.
     #[test]
     fn the_lifecycle_signer_announcement_is_the_table() {
         use crate::payment_operator::addresses::LIFECYCLE_SIGNERS_VERSION;
@@ -1855,10 +1861,11 @@ mod escrow_supported_tests {
         assert_eq!(LIFECYCLE_SIGNERS_VERSION, 1);
         for (name, by_network) in &v.announcements {
             let table = v.table(name);
-            let kinds =
-                advertise_under_both_network_forms(escrow_supported_kinds_from(&table, crate::payment_operator::lifecycle_auth::Mode::Off, |_, _| {
-                    true
-                }));
+            let kinds = advertise_under_both_network_forms(escrow_supported_kinds_from(
+                &table,
+                crate::payment_operator::lifecycle_auth::Mode::Off,
+                |_, _| true,
+            ));
             let mut networks_seen = std::collections::BTreeSet::new();
             for kind in &kinds {
                 let (signers, version) = lifecycle_announcement(kind);
@@ -1919,7 +1926,11 @@ mod escrow_supported_tests {
         // grants nothing. The other networks announce as before.
         use crate::payment_operator::addresses::is_canonical_v1_network;
         let table = v.table("declared");
-        for kind in escrow_supported_kinds_from(&table, crate::payment_operator::lifecycle_auth::Mode::Off, |_, _| false) {
+        for kind in escrow_supported_kinds_from(
+            &table,
+            crate::payment_operator::lifecycle_auth::Mode::Off,
+            |_, _| false,
+        ) {
             let network = resolve_network(&kind.network).unwrap();
             if kind.scheme == Scheme::Escrow {
                 assert!(!is_canonical_v1_network(network), "{}", kind.network);

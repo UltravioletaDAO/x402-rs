@@ -15,11 +15,25 @@
     (`extra.lifecycleEnforced`, `extra.lifecycleEnforcedVersion: 1`).
   - `GET /settle` lists the enforced operators per network next to
     `escrowLifecycleAuth` (`escrowLifecycleEnforced`).
-- **A lifecycle order whose transaction never left can be retried.** Its
-  nonce is no longer spent when the transaction was refused before reaching a
-  mempool (by this process, or by the node at estimation), nor when the order
-  was refused because the operator owner could not be read. A transaction
-  that may have left still spends it, so a retry cannot send twice.
+- **A lifecycle order whose transaction never left can be retried.** The
+  send records whether any of its attempts may have put the transaction in a
+  node's hands. When none did (refused by this process, refused by the node
+  at estimation or on grounds that keep it out of every pool, an RPC that
+  could not be reached), the order's nonce goes back and the same request can
+  be sent again; so does the nonce of an order refused because the operator
+  owner could not be read. An order hands back only its own entry in the
+  replay guard, never one that a later order with the same nonce took over
+  once the first one's deadline had passed.
+- **A `release` or `refundInEscrow` whose transaction may have left no
+  longer invites a retry.** A nonce error, a lost or garbled answer, or a
+  refusal that follows an attempt that may have queued now answers `502`
+  with `error: broadcast_uncertain` and `retryable: false`, and the order's
+  nonce stays spent. Until now a lost answer (a JSON-RPC internal error after
+  the node took the transaction) answered `502` with `retryable: true` and
+  `Retry-After: 30`, with or without a lifecycle order.
+- `/accepts` never copies `lifecycleEnforced` or `lifecycleEnforcedVersion`
+  into a merchant's requirement: like the declared signers, they are read
+  from `/supported` only.
 - **The shared policy vector is version 2**
   (`tests/fixtures/escrow/lifecycle-declared-signer-vector.json`). It adds
   one case and an `enforce` section: the enforced tables, what `/supported`

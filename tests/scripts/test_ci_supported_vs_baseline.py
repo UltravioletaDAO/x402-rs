@@ -74,6 +74,15 @@ class TheComparison(unittest.TestCase):
         self.assertIn("::warning title=/supported dropped a key::exact hedera:mainnet is in", out)
         self.assertIn("[WARN]", out)
 
+    def test_a_supported_of_another_shape_is_a_warning_and_never_a_failure(self):
+        for shape in ("[]", "null", '{"kinds": null}', '{"kinds": [null]}'):
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "supported.json"
+                path.write_text(shape, encoding="utf-8")
+                code, out = run(["--file", str(path)])
+                self.assertEqual(code, 0, out)
+                self.assertIn("::warning title=/supported not compared::", out)
+
     def test_an_unreadable_supported_is_a_warning_and_never_a_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             code, out = run(["--file", str(Path(tmp) / "no-such-supported.json")])

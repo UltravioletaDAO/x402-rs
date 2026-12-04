@@ -109,7 +109,14 @@ def main(argv: Optional[List[str]] = None, repo: Path = REPO) -> int:
     except Exception as error:  # noqa: BLE001
         print(f"::warning title=/supported not compared::could not read it ({error})")
         return 0
-    missing = dropped(body, repo)
+    try:
+        missing = dropped(body, repo)
+    except Exception as error:  # noqa: BLE001 - a body of another shape is reported, never raised
+        print(
+            "::warning title=/supported not compared::it is not the shape this check reads "
+            f"({type(error).__name__}: {error})"
+        )
+        return 0
     for key in missing:
         print(
             f"::warning title=/supported dropped a key::{key} is in {BASELINE} and the live "

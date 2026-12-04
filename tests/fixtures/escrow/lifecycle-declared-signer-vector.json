@@ -1469,6 +1469,12 @@
           "operator": "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb"
         }
       ],
+      "arbitrum": [
+        {
+          "network": "eip155:42161",
+          "operator": "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e"
+        }
+      ],
       "foreign": [
         {
           "network": "eip155:8453",
@@ -1547,6 +1553,53 @@
           },
           "eip155:42161": {
             "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:42220": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:5042": {
+            "0x0258472a1410ac3ad720f1bc83f22b3c0af1fd9d": false
+          }
+        },
+        "enforce": {
+          "eip155:8453": {
+            "0x030353642b936c9d4213cad7bcb0fb8a1489cbe5": true,
+            "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb": true
+          },
+          "eip155:42161": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": true
+          },
+          "eip155:42220": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": true
+          },
+          "eip155:5042": {
+            "0x0258472a1410ac3ad720f1bc83f22b3c0af1fd9d": true
+          }
+        }
+      },
+      "arbitrum": {
+        "off": {
+          "eip155:8453": {
+            "0x030353642b936c9d4213cad7bcb0fb8a1489cbe5": false,
+            "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb": false
+          },
+          "eip155:42161": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:42220": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
+          },
+          "eip155:5042": {
+            "0x0258472a1410ac3ad720f1bc83f22b3c0af1fd9d": false
+          }
+        },
+        "log": {
+          "eip155:8453": {
+            "0x030353642b936c9d4213cad7bcb0fb8a1489cbe5": false,
+            "0x271f9fa7f8907acf178ccfb470076d9129d8f0eb": false
+          },
+          "eip155:42161": {
+            "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": true
           },
           "eip155:42220": {
             "0xc2377a9db1de2520bd6b2756ed012f4e82f7938e": false
@@ -1726,11 +1779,11 @@
       },
       {
         "id": "other-chain-not-enforced",
-        "note": "the enforced address on Base, ordered on Celo: not enforced there",
+        "note": "the operator address Arbitrum enforces, ordered on Celo, which shares it and enforces nothing: not enforced there",
         "order": "other-chain",
         "withoutOrder": false,
         "table": "declared",
-        "enforced": "baseA",
+        "enforced": "arbitrum",
         "mode": "log",
         "decision": "proceed"
       },

@@ -44,6 +44,7 @@
 //! unchecked costs reputation, an escrow order that goes unchecked costs money.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -397,14 +398,26 @@ pub fn pre_evaluate(
     ctx: &OrderContext<'_>,
     replay: &ReplayGuard,
 ) -> Step {
+    pre_evaluate_claiming(auth, ctx, replay).0
+}
+
+/// [`pre_evaluate`], with the claim on the nonce the order consumed: `Some`
+/// exactly when the order got past the replay check, which is when its nonce
+/// was consumed.
+fn pre_evaluate_claiming(
+    auth: Option<&LifecycleAuth>,
+    ctx: &OrderContext<'_>,
+    replay: &ReplayGuard,
+) -> (Step, Option<NonceClaim>) {
+    let refused = |verdict| (Step::Verdict(verdict), None);
     let Some(auth) = auth else {
-        return Step::Verdict(Verdict::Missing);
+        return refused(Verdict::Missing);
     };
     if auth.deadline < ctx.now {
-        return Step::Verdict(Verdict::Expired);
+        return refused(Verdict::Expired);
     }
     if auth.deadline - ctx.now > ctx.max_deadline_secs {
-        return Step::Verdict(Verdict::DeadlineTooFar);
+        return refused(Verdict::DeadlineTooFar);
     }
     let digest = signing_hash(
         ctx.action,
@@ -416,12 +429,12 @@ pub fn pre_evaluate(
     );
     match recover(auth, digest) {
         Some(recovered) if recovered == auth.signer => {}
-        _ => return Step::Verdict(Verdict::BadSignature),
+        _ => return refused(Verdict::BadSignature),
     }
-    if !replay.check_and_insert(auth.nonce, auth.deadline, ctx.now) {
-        return Step::Verdict(Verdict::Replayed);
-    }
-    match local_role(ctx, auth.signer) {
+    let Some(claim) = replay.claim(auth.nonce, auth.deadline, ctx.now) else {
+        return refused(Verdict::Replayed);
+    };
+    let step = match local_role(ctx, auth.signer) {
         Some(role) => Step::Verdict(Verdict::Ok {
             signer: auth.signer,
             role,
@@ -435,7 +448,8 @@ pub fn pre_evaluate(
         None => Step::NeedsOwner {
             signer: auth.signer,
         },
-    }
+    };
+    (step, Some(claim))
 }
 
 /// The lifecycle signer `table` declares for `operator` on `network`
@@ -513,54 +527,70 @@ fn describe(verdict: &Verdict) -> String {
 /// window that survives a deploy is bounded by the deadline ceiling.
 #[derive(Debug, Default)]
 pub struct ReplayGuard {
-    seen: Mutex<HashMap<B256, u64>>,
+    seen: Mutex<HashMap<B256, Consumed>>,
+    tickets: AtomicU64,
+}
+
+/// One entry of the guard: until when the nonce stays spent, and the ticket
+/// of the order that spent it.
+#[derive(Debug, Clone, Copy)]
+struct Consumed {
+    expires_at: u64,
+    ticket: u64,
+}
+
+/// What an order holds once it consumed a nonce: the nonce and the ticket of
+/// its own entry. [`ReplayGuard::release`] takes it, so an order can hand
+/// back its own entry and never one a later order put there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NonceClaim {
+    nonce: B256,
+    ticket: u64,
 }
 
 impl ReplayGuard {
-    /// `true` when `nonce` was fresh and is now consumed.
-    pub fn check_and_insert(&self, nonce: B256, expires_at: u64, now: u64) -> bool {
+    /// The claim on `nonce` when it was fresh and is now consumed until
+    /// `expires_at`; `None` when an entry that has not expired holds it.
+    ///
+    /// An expired entry is taken over by the new order, under a new ticket.
+    pub fn claim(&self, nonce: B256, expires_at: u64, now: u64) -> Option<NonceClaim> {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         if seen.len() > 4096 {
-            seen.retain(|_, exp| *exp >= now);
+            seen.retain(|_, entry| entry.expires_at >= now);
         }
         match seen.get(&nonce) {
-            Some(exp) if *exp >= now => false,
+            Some(entry) if entry.expires_at >= now => None,
             _ => {
-                seen.insert(nonce, expires_at);
-                true
+                let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
+                seen.insert(nonce, Consumed { expires_at, ticket });
+                Some(NonceClaim { nonce, ticket })
             }
         }
     }
 
-    /// Hand `nonce` back: the order that consumed it sent nothing, so the
-    /// same order may be submitted again (the retry of a request that failed
-    /// before its transaction left) instead of answering `replayed`.
-    pub fn release(&self, nonce: B256) {
-        self.seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&nonce);
-    }
-}
-
-/// Hand back the nonce an order consumed in the process guard: nothing was
-/// sent for it (see [`ReplayGuard::release`]).
-pub fn release_nonce(nonce: B256) {
-    replay_guard().release(nonce);
-}
-
-/// The nonce `verdict` consumed in the replay guard, if any: [`pre_evaluate`]
-/// consumes it once the deadline and the signature hold, before it resolves
-/// the role.
-fn consumed_nonce(verdict: &Verdict, lifecycle: &EscrowLifecyclePayload) -> Option<B256> {
-    match verdict {
-        Verdict::Ok { .. }
-        | Verdict::UnauthorizedRole { .. }
-        | Verdict::OwnerUnverifiable { .. } => {
-            lifecycle.lifecycle_auth.as_ref().map(|auth| auth.nonce)
+    /// Hand back the entry `claim` names: the order that consumed it sent
+    /// nothing, so the same order may be submitted again (the retry of a
+    /// request that failed before its transaction left) instead of answering
+    /// `replayed`.
+    ///
+    /// A no-op when the entry is no longer that order's: once its deadline
+    /// passed, another order with the same nonce may have taken it over and
+    /// sent, and that one stays spent.
+    pub fn release(&self, claim: NonceClaim) {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen
+            .get(&claim.nonce)
+            .is_some_and(|entry| entry.ticket == claim.ticket)
+        {
+            seen.remove(&claim.nonce);
         }
-        _ => None,
     }
+}
+
+/// Hand back an order's entry in the process guard: nothing was sent for it
+/// (see [`ReplayGuard::release`]).
+pub fn hand_back(claim: NonceClaim) {
+    replay_guard().release(claim);
 }
 
 fn replay_guard() -> &'static ReplayGuard {
@@ -648,17 +678,17 @@ pub fn effective_mode(global: Mode, enforced: bool) -> Mode {
 /// `off`. `abi` is the operator generation the request resolved to; it decides
 /// which getter names the operator owner.
 ///
-/// On a go, returns the nonce the order consumed, if any: the caller hands it
-/// back ([`release_nonce`]) when it then sends nothing, so the same order can
-/// be retried. A no-go sends nothing; its nonce is handed back here only when
-/// the refusal tells the caller to retry (`owner_unverifiable`).
+/// On a go, returns the claim on the nonce the order consumed, if any: the
+/// caller hands it back ([`hand_back`]) when it then sends nothing, so the
+/// same order can be retried. A no-go sends nothing; its claim is handed back
+/// here only when the refusal tells the caller to retry (`owner_unverifiable`).
 pub async fn gate(
     action: LifecycleAction,
     lifecycle: &EscrowLifecyclePayload,
     network: Network,
     provider: &EvmProvider,
     abi: OperatorAbi,
-) -> Result<Option<B256>, OperatorError> {
+) -> Result<Option<NonceClaim>, OperatorError> {
     gate_with(
         mode(),
         OperatorAddresses::for_network,
@@ -675,6 +705,7 @@ pub async fn gate(
 
 /// [`gate`] under an explicit mode, so the chain half can be tested without
 /// touching the process environment.
+#[cfg(test)]
 pub(super) async fn gate_with_mode(
     mode: Mode,
     action: LifecycleAction,
@@ -682,7 +713,7 @@ pub(super) async fn gate_with_mode(
     network: Network,
     provider: &EvmProvider,
     abi: OperatorAbi,
-) -> Result<Option<B256>, OperatorError> {
+) -> Result<Option<NonceClaim>, OperatorError> {
     gate_with(
         mode,
         OperatorAddresses::for_network,
@@ -710,7 +741,7 @@ pub(super) async fn gate_with(
     network: Network,
     provider: &EvmProvider,
     abi: OperatorAbi,
-) -> Result<Option<B256>, OperatorError> {
+) -> Result<Option<NonceClaim>, OperatorError> {
     let payment_info = ContractPaymentInfo::from_lifecycle_payload(lifecycle);
     let enforced =
         table(network).is_some_and(|addrs| addrs.lifecycle_enforced_for(payment_info.operator));
@@ -718,7 +749,7 @@ pub(super) async fn gate_with(
     if mode == Mode::Off {
         return Ok(None);
     }
-    let verdict = evaluate(
+    let (verdict, claim) = evaluate(
         action, lifecycle, network, provider, abi, &table, now, replay,
     )
     .await?;
@@ -759,15 +790,14 @@ pub(super) async fn gate_with(
             "escrow lifecycle order NOT authorized"
         );
     }
-    let consumed = consumed_nonce(&verdict, lifecycle);
     match decide(mode, &verdict) {
-        Ok(()) => Ok(consumed),
+        Ok(()) => Ok(claim),
         Err(refusal) => {
             // A refusal the caller is told to retry (the owner could not be
             // read) must not leave its nonce spent: the retry would answer
             // `replayed`. Any other refusal keeps it, as before.
-            if let (Verdict::OwnerUnverifiable { .. }, Some(nonce)) = (&verdict, consumed) {
-                replay.release(nonce);
+            if let (Verdict::OwnerUnverifiable { .. }, Some(claim)) = (&verdict, claim) {
+                replay.release(claim);
             }
             Err(refusal)
         }
@@ -780,6 +810,8 @@ pub(super) async fn gate_with(
 /// [`gate_with_mode`] does short of logging and deciding; `table`, `now` and
 /// `replay` are what it takes from the process (`OperatorAddresses::for_network`,
 /// the clock, the process guard), so the policy vector can run the same path.
+/// With the verdict comes the claim on the nonce the order consumed, if it
+/// consumed one.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn evaluate(
     action: LifecycleAction,
@@ -790,7 +822,7 @@ pub(super) async fn evaluate(
     table: impl Fn(Network) -> Option<OperatorAddresses>,
     now: u64,
     replay: &ReplayGuard,
-) -> Result<Verdict, OperatorError> {
+) -> Result<(Verdict, Option<NonceClaim>), OperatorError> {
     let chain_id = EvmChain::try_from(network)
         .map_err(|_| OperatorError::NonEvmNetwork)?
         .chain_id;
@@ -804,16 +836,15 @@ pub(super) async fn evaluate(
         max_deadline_secs: max_deadline_secs(),
         declared_signer: declared_signer(table, network, payment_info.operator),
     };
-    Ok(
-        match pre_evaluate(lifecycle.lifecycle_auth.as_ref(), &ctx, replay) {
-            Step::Verdict(v) => v,
-            Step::NeedsOwner { signer } => {
-                let owner =
-                    read_operator_owner(provider, chain_id, payment_info.operator, abi).await;
-                finish_with_owner(signer, owner)
-            }
-        },
-    )
+    let (step, claim) = pre_evaluate_claiming(lifecycle.lifecycle_auth.as_ref(), &ctx, replay);
+    let verdict = match step {
+        Step::Verdict(v) => v,
+        Step::NeedsOwner { signer } => {
+            let owner = read_operator_owner(provider, chain_id, payment_info.operator, abi).await;
+            finish_with_owner(signer, owner)
+        }
+    };
+    Ok((verdict, claim))
 }
 
 #[cfg(test)]
@@ -1293,9 +1324,9 @@ mod tests {
     #[test]
     fn the_replay_guard_forgets_expired_nonces() {
         let guard = ReplayGuard::default();
-        assert!(guard.check_and_insert(nonce(1), NOW + 10, NOW));
-        assert!(!guard.check_and_insert(nonce(1), NOW + 10, NOW + 5));
-        assert!(guard.check_and_insert(nonce(1), NOW + 100, NOW + 11));
+        assert!(guard.claim(nonce(1), NOW + 10, NOW).is_some());
+        assert!(guard.claim(nonce(1), NOW + 10, NOW + 5).is_none());
+        assert!(guard.claim(nonce(1), NOW + 100, NOW + 11).is_some());
     }
 
     impl Step {
@@ -1617,7 +1648,7 @@ mod tests {
         let guard = ReplayGuard::default();
         let mut outcomes = Vec::new();
         for _ in &c.expected {
-            let verdict = evaluate(
+            let (verdict, _) = evaluate(
                 c.action(),
                 &payload,
                 network,
@@ -1736,7 +1767,7 @@ mod tests {
                 .clear()
         };
         forget_owners();
-        let category = |decision: Result<Option<B256>, OperatorError>| match decision {
+        let category = |decision: Result<Option<NonceClaim>, OperatorError>| match decision {
             Ok(_) => None,
             Err(OperatorError::LifecycleAuthRejected { category, .. }) => Some(category),
             Err(other) => panic!("not a decision of the gate: {other:?}"),
@@ -2025,16 +2056,73 @@ mod tests {
         }
     }
 
+    /// Arbitrum and Celo share their operator address. A row enforcing it on
+    /// Arbitrum raises `log` there and nowhere else: the same order without
+    /// `lifecycleAuth` is refused on Arbitrum and goes on on Celo.
+    #[tokio::test]
+    async fn an_address_two_networks_share_is_enforced_only_where_its_row_is() {
+        let v = crate::payment_operator::lifecycle_vector::vector();
+        let c = v.case("other-chain");
+        let mut payload = c.payload(&v);
+        payload.lifecycle_auth = None;
+        let (node, provider, abi) = node_for_case(&v, c).await;
+        for (network, enforced) in [(Network::Arbitrum, true), (Network::Celo, false)] {
+            let outcome = gate_with(
+                Mode::Log,
+                v.table_enforcing(&c.table, "arbitrum"),
+                &ReplayGuard::default(),
+                v.now,
+                c.action(),
+                &payload,
+                network,
+                &provider,
+                abi,
+            )
+            .await;
+            match (enforced, outcome) {
+                (true, Err(OperatorError::LifecycleAuthRejected { category, .. })) => {
+                    assert_eq!(category, "missing", "{network}")
+                }
+                (false, Ok(None)) => {}
+                (_, got) => panic!("{network}: enforced {enforced}, got {got:?}"),
+            }
+        }
+        assert!(node.sent().is_empty());
+    }
+
     /// A nonce handed back can be consumed again; one never handed back
     /// cannot.
     #[test]
     fn a_released_nonce_can_be_consumed_again() {
         let guard = ReplayGuard::default();
-        assert!(guard.check_and_insert(nonce(7), NOW + 60, NOW));
-        assert!(!guard.check_and_insert(nonce(7), NOW + 60, NOW));
-        guard.release(nonce(7));
-        assert!(guard.check_and_insert(nonce(7), NOW + 60, NOW));
-        assert!(!guard.check_and_insert(nonce(7), NOW + 60, NOW));
+        let claim = guard.claim(nonce(7), NOW + 60, NOW).expect("fresh");
+        assert!(guard.claim(nonce(7), NOW + 60, NOW).is_none());
+        guard.release(claim);
+        assert!(guard.claim(nonce(7), NOW + 60, NOW).is_some());
+        assert!(guard.claim(nonce(7), NOW + 60, NOW).is_none());
+    }
+
+    /// An order hands back only its own entry. Order A's deadline passes while
+    /// it is still running, order B with the same nonce takes the entry over
+    /// and sends, and A then fails before sending: A's hand-back must leave B's
+    /// nonce spent, or B could run a second time.
+    #[test]
+    fn a_late_hand_back_never_frees_a_later_orders_entry() {
+        let guard = ReplayGuard::default();
+        let a = guard
+            .claim(nonce(9), NOW, NOW)
+            .expect("order A, deadline = now");
+        let b = guard
+            .claim(nonce(9), NOW + 600, NOW + 1)
+            .expect("order B takes the expired entry over");
+        assert_ne!(a, b);
+        guard.release(a);
+        assert!(
+            guard.claim(nonce(9), NOW + 600, NOW + 2).is_none(),
+            "B was accepted and sent: its nonce stays spent"
+        );
+        guard.release(b);
+        assert!(guard.claim(nonce(9), NOW + 600, NOW + 3).is_some());
     }
 
     /// An order the gate refuses after consuming its nonce sends nothing, so
@@ -2088,7 +2176,10 @@ mod tests {
             abi,
         )
         .await;
-        assert_eq!(second.expect("judged again, not replayed"), Some(c.nonce()));
+        assert!(
+            second.expect("judged again, not replayed").is_some(),
+            "accepted, it holds a claim on its nonce"
+        );
         // Accepted, it is consumed: a third submission is a replay.
         let third = gate_with(
             Mode::Enforce,

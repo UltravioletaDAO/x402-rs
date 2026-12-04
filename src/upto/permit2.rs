@@ -495,6 +495,7 @@ async fn execute_settlement(
     let calldata = settle_call.abi_encode();
 
     let meta_tx = MetaTransaction {
+        witness: None,
         authorization_list: None,
         gas_kind: crate::chain::gas_ceiling::GasKind::UptoSettle,
         to: UPTO_PERMIT2_PROXY_ADDRESS,

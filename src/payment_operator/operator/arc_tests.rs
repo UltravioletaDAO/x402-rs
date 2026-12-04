@@ -1528,9 +1528,9 @@ async fn a_lifecycle_order_whose_send_was_refused_can_be_retried() {
     let (first, sent_after_first) = first;
     match &first {
         Err(OperatorError::ContractCall(message)) => {
-            assert!(message.starts_with("not sent: "), "{message}")
+            assert!(message.contains("execution reverted"), "{message}")
         }
-        other => panic!("the refused send is a ContractCall marked not sent: {other:?}"),
+        other => panic!("the refused send is the node's revert: {other:?}"),
     }
     assert_eq!(sent_after_first, 0, "nothing left on the first attempt");
     second.expect("the retry is judged again and goes out");
@@ -1561,10 +1561,10 @@ async fn a_lifecycle_order_whose_send_may_have_left_is_not_retried() {
         (first, sent_after_first, second)
     })
     .await;
-    assert!(first.is_err(), "{first:?}");
-    if let Err(OperatorError::ContractCall(message)) = &first {
-        assert!(!message.starts_with("not sent: "), "{message}");
-    }
+    assert!(
+        matches!(first, Err(OperatorError::BroadcastUncertain(_))),
+        "a send that may have left answers broadcast_uncertain: {first:?}"
+    );
     assert!(sent_after_first >= 1, "the node took the transaction");
     assert!(
         matches!(

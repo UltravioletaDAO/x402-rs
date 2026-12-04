@@ -433,10 +433,17 @@ pub const LIFECYCLE_ENFORCED_VERSION: u32 = 1;
 /// with none is left out. What `GET /settle` publishes as
 /// `escrowLifecycleEnforced`.
 pub fn lifecycle_enforced_by_network() -> BTreeMap<String, Vec<Address>> {
+    lifecycle_enforced_by_network_from(OperatorAddresses::for_network)
+}
+
+/// [`lifecycle_enforced_by_network`] of the operator table `table`.
+pub(crate) fn lifecycle_enforced_by_network_from(
+    table: impl Fn(Network) -> Option<OperatorAddresses>,
+) -> BTreeMap<String, Vec<Address>> {
     ESCROW_NETWORKS
         .iter()
         .filter_map(|&network| {
-            let enforced = OperatorAddresses::for_network(network)?.lifecycle_enforced_set();
+            let enforced = table(network)?.lifecycle_enforced_set();
             (!enforced.is_empty()).then(|| (network.to_caip2(), enforced.into_iter().collect()))
         })
         .collect()
@@ -497,7 +504,8 @@ pub struct OperatorAddresses {
     /// operator enters or leaves by a pull request to this table and to its
     /// test (`the_lifecycle_enforced_operators_are_these`), never by
     /// configuration. An enforced operator without a declared signer is valid:
-    /// its escrows then take only what the parties themselves sign.
+    /// its escrows then take the orders the lifecycle gate admits without one
+    /// (the payer, the receiver, the operator owner).
     pub lifecycle_enforced: Vec<Address>,
 }
 
@@ -590,8 +598,8 @@ impl OperatorAddresses {
                 token_collector: base_mainnet::TOKEN_COLLECTOR,
                 protocol_fee_config: base_mainnet::PROTOCOL_FEE_CONFIG,
                 refund_request: base_mainnet::REFUND_REQUEST,
-                // Execution Market's operator only, not the second one.
                 lifecycle_enforced: vec![],
+                // Execution Market's operator only, not the second one.
                 lifecycle_signers: execution_market(address!(
                     "271f9fa7f8907aCf178CCFB470076D9129D8F0Eb"
                 )),
@@ -978,12 +986,6 @@ mod tests {
         }
     }
 
-    /// The lifecycle signers in force, network by network, written out here
-    /// rather than read back from the table: Execution Market's signer for its
-    /// operator on the nine networks where it signs its own orders, and nobody
-    /// anywhere else -- not the second operator of Base, SKALE, Robinhood
-    /// Chain, Arc testnet nor any testnet. A change to the table is a change to
-    /// this test.
     /// No operator is enforced today: under `ESCROW_LIFECYCLE_AUTH=log` every
     /// operator still only logs. An operator is enforced by a pull request to
     /// this table and to this test.
@@ -1030,6 +1032,53 @@ mod tests {
         assert!(!polygon.lifecycle_enforced_for(declared));
     }
 
+    /// What `GET /settle` publishes as `escrowLifecycleEnforced`, for a table
+    /// with rows: each network with an enforced operator, by CAIP-2 id, with
+    /// the operators it declares; a row for an operator the network does not
+    /// declare, and a network with no row, are left out. Arbitrum and Celo
+    /// share their operator address, and a row for Arbitrum names Arbitrum only.
+    #[test]
+    fn the_settle_info_lists_the_enforced_operators_of_a_table() {
+        let base_declared = OperatorAddresses::for_network(Network::Base)
+            .unwrap()
+            .payment_operators[0];
+        let foreign = OperatorAddresses::for_network(Network::Ethereum)
+            .unwrap()
+            .payment_operators[0];
+        let shared = OperatorAddresses::for_network(Network::Arbitrum)
+            .unwrap()
+            .payment_operators[0];
+        assert!(OperatorAddresses::for_network(Network::Celo)
+            .unwrap()
+            .payment_operators
+            .contains(&shared));
+        let table = |network: Network| {
+            OperatorAddresses::for_network(network).map(|mut addrs| {
+                addrs.lifecycle_enforced = match network {
+                    Network::Base => vec![base_declared, foreign],
+                    Network::Arbitrum => vec![shared],
+                    Network::Polygon => vec![foreign],
+                    _ => vec![],
+                };
+                addrs
+            })
+        };
+        let listed = lifecycle_enforced_by_network_from(table);
+        let expected: BTreeMap<String, Vec<Address>> = [
+            (Network::Base.to_caip2(), vec![base_declared]),
+            (Network::Arbitrum.to_caip2(), vec![shared]),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(listed, expected);
+    }
+
+    /// The lifecycle signers in force, network by network, written out here
+    /// rather than read back from the table: Execution Market's signer for its
+    /// operator on the nine networks where it signs its own orders, and nobody
+    /// anywhere else -- not the second operator of Base, SKALE, Robinhood
+    /// Chain, Arc testnet nor any testnet. A change to the table is a change to
+    /// this test.
     #[test]
     fn the_declared_lifecycle_signers_are_these() {
         let em = EXECUTION_MARKET_LIFECYCLE_SIGNER;

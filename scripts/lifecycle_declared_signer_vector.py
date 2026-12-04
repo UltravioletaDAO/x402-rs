@@ -379,6 +379,9 @@ def enforced_tables():
     return {
         "none": [],
         "baseA": [{"network": BASE, "operator": BASE_A}],
+        # Arbitrum and Celo share their operator address: a row for Arbitrum
+        # enforces it on Arbitrum only.
+        "arbitrum": [{"network": ARBITRUM, "operator": ARB_CELO}],
         # A row for an operator Base does not declare enforces nothing (fail closed).
         "foreign": [{"network": BASE, "operator": ETHEREUM_OP}],
     }
@@ -461,9 +464,9 @@ def enforce_cases():
                      note="an enforced operator with no declared signer takes what its parties sign"),
         enforce_case("other-operator-not-enforced", "other-operator", "baseA", PROCEED,
                      note="Base/B, not enforced, under log: its unauthorized order goes on"),
-        enforce_case("other-chain-not-enforced", "other-chain", "baseA", PROCEED,
-                     note="the enforced address on Base, ordered on Celo: not enforced there"),
-        enforce_case("global-enforce-not-in-column", "receiver-refund", "none", reject("missing"),
+        enforce_case("other-chain-not-enforced", "other-chain", "arbitrum", PROCEED,
+                     note="the operator address Arbitrum enforces, ordered on Celo, which shares it"
+                          " and enforces nothing: not enforced there"),        enforce_case("global-enforce-not-in-column", "receiver-refund", "none", reject("missing"),
                      mode="enforce", without_order=True, note="global enforce: every operator"),
         enforce_case("global-off-enforced", "receiver-refund", "baseA", PROCEED, mode="off",
                      without_order=True,

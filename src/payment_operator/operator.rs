@@ -20,7 +20,7 @@ use alloy::sol;
 use alloy::sol_types::SolCall;
 use tracing::{debug, error, info, instrument, warn};
 
-use crate::chain::evm::{EvmProvider, MetaEvmProvider, MetaTransaction};
+use crate::chain::evm::{BroadcastWitness, EvmProvider, MetaEvmProvider, MetaTransaction};
 use crate::chain::NetworkProvider;
 use crate::network::Network;
 use crate::provider_cache::{HasProviderMap, ProviderMap};
@@ -33,7 +33,7 @@ use super::addresses::{
 };
 use super::autoverify;
 use super::errors::OperatorError;
-use super::lifecycle_auth::{self, LifecycleAction};
+use super::lifecycle_auth::{self, LifecycleAction, NonceClaim};
 use super::types::{
     ContractPaymentInfo, EscrowExtra, EscrowLifecyclePayload, EscrowPayload, EscrowPaymentInfo,
     EscrowStateQuery, EscrowStateResponse,
@@ -607,7 +607,7 @@ where
         .ok_or_else(|| OperatorError::unsupported_network(&network))?;
     let evm_provider = get_evm_provider(facilitator, network)?;
     let abi = resolve_operator_abi(network, extra)?;
-    let consumed = lifecycle_auth::gate(
+    let claim = lifecycle_auth::gate(
         LifecycleAction::Release,
         lifecycle,
         network,
@@ -615,13 +615,20 @@ where
         abi,
     )
     .await?;
-    let tx_hash = match execute_release(lifecycle, extra, &addrs, evm_provider, network, abi).await
+    let witness = BroadcastWitness::default();
+    let tx_hash = match execute_release(
+        lifecycle,
+        extra,
+        &addrs,
+        evm_provider,
+        network,
+        abi,
+        &witness,
+    )
+    .await
     {
         Ok(tx_hash) => tx_hash,
-        Err(error) => {
-            hand_back_if_nothing_sent(consumed, &error);
-            return Err(error);
-        }
+        Err(error) => return Err(after_failed_lifecycle(claim, &witness, error)),
     };
 
     info!(tx_hash = ?tx_hash, "Escrow release transaction submitted");
@@ -661,7 +668,7 @@ where
         .ok_or_else(|| OperatorError::unsupported_network(&network))?;
     let evm_provider = get_evm_provider(facilitator, network)?;
     let abi = resolve_operator_abi(network, extra)?;
-    let consumed = lifecycle_auth::gate(
+    let claim = lifecycle_auth::gate(
         LifecycleAction::RefundInEscrow,
         lifecycle,
         network,
@@ -669,6 +676,7 @@ where
         abi,
     )
     .await?;
+    let witness = BroadcastWitness::default();
     let tx_hash = match execute_refund_in_escrow(
         lifecycle,
         extra,
@@ -676,14 +684,12 @@ where
         evm_provider,
         network,
         abi,
+        &witness,
     )
     .await
     {
         Ok(tx_hash) => tx_hash,
-        Err(error) => {
-            hand_back_if_nothing_sent(consumed, &error);
-            return Err(error);
-        }
+        Err(error) => return Err(after_failed_lifecycle(claim, &witness, error)),
     };
 
     info!(tx_hash = ?tx_hash, "Escrow refundInEscrow transaction submitted");
@@ -946,7 +952,14 @@ async fn execute_authorize(
         collectorData: collector_data,
     };
 
-    send_operator_tx(provider, target, &call, Some(provider.pinned_signer())).await
+    send_operator_tx(
+        provider,
+        target,
+        &call,
+        Some(provider.pinned_signer()),
+        None,
+    )
+    .await
 }
 
 /// Execute release on PaymentOperator
@@ -964,6 +977,7 @@ async fn execute_release(
     provider: &EvmProvider,
     network: Network,
     abi: OperatorAbi,
+    witness: &BroadcastWitness,
 ) -> Result<B256, OperatorError> {
     validate_addresses(network, extra, addrs, false)?;
 
@@ -994,14 +1008,28 @@ async fn execute_release(
             amount,
             data: Bytes::new(),
         };
-        send_operator_tx(provider, target, &call, Some(provider.pinned_signer())).await
+        send_operator_tx(
+            provider,
+            target,
+            &call,
+            Some(provider.pinned_signer()),
+            Some(witness),
+        )
+        .await
     } else if abi == OperatorAbi::Create3 {
         let call = OperatorContract::releaseCall {
             paymentInfo: payment_info_abi,
             amount,
             data: alloy::primitives::Bytes::new(),
         };
-        send_operator_tx(provider, target, &call, Some(provider.pinned_signer())).await
+        send_operator_tx(
+            provider,
+            target,
+            &call,
+            Some(provider.pinned_signer()),
+            Some(witness),
+        )
+        .await
     } else {
         // Legacy ABI: release(PaymentInfo, uint256) without bytes data
         // Manually encode with old selector 0xecf39b0a
@@ -1010,6 +1038,7 @@ async fn execute_release(
         let mut calldata = vec![0xec, 0xf3, 0x9b, 0x0a]; // old release selector
         calldata.extend_from_slice(&encoded_args);
         let meta_tx = MetaTransaction {
+            witness: Some(witness.clone()),
             authorization_list: None,
             gas_kind: crate::chain::gas_ceiling::GasKind::PaymentOperator,
             to: target,
@@ -1039,6 +1068,7 @@ async fn execute_refund_in_escrow(
     provider: &EvmProvider,
     network: Network,
     abi: OperatorAbi,
+    witness: &BroadcastWitness,
 ) -> Result<B256, OperatorError> {
     validate_addresses(network, extra, addrs, false)?;
 
@@ -1080,6 +1110,7 @@ async fn execute_refund_in_escrow(
             provider,
             network,
             target,
+            witness,
         )
         .await
     } else if abi == OperatorAbi::Create3 {
@@ -1088,7 +1119,14 @@ async fn execute_refund_in_escrow(
             amount,
             data: alloy::primitives::Bytes::new(),
         };
-        send_operator_tx(provider, target, &call, Some(provider.pinned_signer())).await
+        send_operator_tx(
+            provider,
+            target,
+            &call,
+            Some(provider.pinned_signer()),
+            Some(witness),
+        )
+        .await
     } else {
         // Legacy ABI: refundInEscrow(PaymentInfo, uint120) without bytes data
         // Manually encode with old selector 0xe2b8996f
@@ -1097,6 +1135,7 @@ async fn execute_refund_in_escrow(
         let mut calldata = vec![0xe2, 0xb8, 0x99, 0x6f]; // old refundInEscrow selector
         calldata.extend_from_slice(&encoded_args);
         let meta_tx = MetaTransaction {
+            witness: Some(witness.clone()),
             authorization_list: None,
             gas_kind: crate::chain::gas_ceiling::GasKind::PaymentOperator,
             to: target,
@@ -1137,6 +1176,7 @@ async fn void_whole_authorization(
     provider: &EvmProvider,
     network: Network,
     target: Address,
+    witness: &BroadcastWitness,
 ) -> Result<B256, OperatorError> {
     assert_v3_target_is_operator(target, payment_info.operator)?;
     assert_v3_target_has_code(provider, network, target).await?;
@@ -1160,7 +1200,14 @@ async fn void_whole_authorization(
         paymentInfo: payment_info.to_v3_abi_type(),
         data: Bytes::new(),
     };
-    send_operator_tx(provider, target, &call, Some(provider.pinned_signer())).await
+    send_operator_tx(
+        provider,
+        target,
+        &call,
+        Some(provider.pinned_signer()),
+        Some(witness),
+    )
+    .await
 }
 
 /// On a canonical v1 network, the operator a NEW authorization goes to must
@@ -1417,77 +1464,55 @@ fn send_failure(error: crate::chain::FacilitatorLocalError) -> OperatorError {
         crate::chain::FacilitatorLocalError::SettlementUnconfirmed(tx, network) => {
             OperatorError::SettlementUnconfirmed(tx, network)
         }
-        e => OperatorError::ContractCall(format!(
-            "{}{}",
-            not_sent_prefix(&e),
-            crate::redact::scrub_urls(&format!("{e:?}"))
-        )),
+        e => OperatorError::ContractCall(crate::redact::scrub_urls(&format!("{e:?}"))),
     }
 }
 
-/// How a send error starts when it proves the transaction never entered a
-/// mempool ([`refused_before_broadcast`]): the one mark
-/// [`nothing_was_broadcast`] trusts on a `ContractCall`.
-const NOT_SENT: &str = "not sent: ";
-
-/// [`NOT_SENT`] when `error` proves nothing was broadcast, `""` otherwise.
-fn not_sent_prefix(error: &crate::chain::FacilitatorLocalError) -> &'static str {
-    if refused_before_broadcast(error) {
-        NOT_SENT
-    } else {
-        ""
-    }
-}
-
-/// Whether a send failure proves the transaction never entered a mempool:
-/// this process refused it (no writer grant, a signer it does not hold, a gas
-/// estimate above the ceiling), or the node refused it before queueing it
-/// (`chain::evm::is_pre_broadcast_rejection`: a revert at estimation, funds,
-/// fees). Anything else -- a nonce error, a lost answer, a receipt that did not
-/// come, a mined revert -- may have a transaction behind it.
-fn refused_before_broadcast(error: &crate::chain::FacilitatorLocalError) -> bool {
-    use crate::chain::FacilitatorLocalError as E;
-    match error {
-        E::WriterLeaseUnavailable(_) | E::GasOverLimit { .. } => true,
-        E::ContractCall(message) => {
-            message.starts_with("refusing to send from")
-                || crate::chain::evm::is_pre_broadcast_rejection(message)
-        }
-        _ => false,
-    }
-}
-
-/// Whether a failed `release` / `refundInEscrow` execution proves no
-/// transaction was broadcast, so its lifecycle order's nonce can be handed
-/// back (`lifecycle_auth::release_nonce`) and the same order retried.
+/// What a failed `release` / `refundInEscrow` execution answers, and what
+/// becomes of the nonce its lifecycle order consumed in the gate.
 ///
-/// The execution only reaches the chain through the send paths, whose errors
-/// are `SettlementUnconfirmed` (broadcast, no verdict) or `ContractCall`,
-/// marked [`NOT_SENT`] when the send was refused before any mempool. Every
-/// other error comes from the checks and reads before the send, as does an
-/// `eth_call` that failed.
-fn nothing_was_broadcast(error: &OperatorError) -> bool {
-    match error {
-        OperatorError::SettlementUnconfirmed(..) => false,
-        OperatorError::ContractCall(message) => {
-            message.starts_with(NOT_SENT) || message.starts_with("eth_call failed")
-        }
-        _ => true,
-    }
-}
-
-/// After a failed lifecycle execution: hand back the nonce its order
-/// consumed in the gate when the failure proves nothing was broadcast.
-/// Synchronous on purpose: wrapping the execution future in another would
-/// grow every settle future that holds it.
-fn hand_back_if_nothing_sent(consumed: Option<B256>, error: &OperatorError) {
-    if let Some(nonce) = consumed {
-        if nothing_was_broadcast(error) {
-            lifecycle_auth::release_nonce(nonce);
+/// The send records in `witness` whether any of its attempts may have put the
+/// transaction in a node's hands (`chain::evm::BroadcastWitness`):
+/// - none did: nothing the execution signed can be mined, so the order's own
+///   claim goes back (`lifecycle_auth::hand_back`) and the same order can be
+///   retried, and the error answers as it always did;
+/// - one did and its receipt was read: the error is the chain's verdict on
+///   that one transaction (a mined revert), and stays;
+/// - one did and no verdict came back: `SettlementUnconfirmed`, with its hash,
+///   stays;
+/// - otherwise (a nonce error, a lost answer, a refusal after an earlier
+///   attempt that may have queued): [`OperatorError::BroadcastUncertain`], which
+///   never invites a retry.
+///
+/// In every case but the first the claim stays spent: a transaction may be
+/// behind it.
+///
+/// Synchronous on purpose: wrapping the execution future in another would grow
+/// every settle future that holds it.
+fn after_failed_lifecycle(
+    claim: Option<NonceClaim>,
+    witness: &BroadcastWitness,
+    error: OperatorError,
+) -> OperatorError {
+    if witness.nothing_left() {
+        if let Some(claim) = claim {
+            lifecycle_auth::hand_back(claim);
             info!(
                 error = %error,
                 "escrow lifecycle execution sent nothing; its order may be retried"
             );
+        }
+        return error;
+    }
+    match error {
+        OperatorError::SettlementUnconfirmed(..) => error,
+        error if witness.one_transaction_with_receipt() => error,
+        error => {
+            warn!(
+                error = %error,
+                "escrow lifecycle transaction may have been broadcast; answering not retryable"
+            );
+            OperatorError::BroadcastUncertain(error.to_string())
         }
     }
 }
@@ -1590,6 +1615,7 @@ async fn send_operator_tx(
     target: alloy::primitives::Address,
     call: &impl SolCall,
     from: Option<alloy::primitives::Address>,
+    witness: Option<&BroadcastWitness>,
 ) -> Result<B256, OperatorError> {
     let calldata = call.abi_encode();
     // Keep the selector: on a bare revert it is the only clue about *which*
@@ -1600,6 +1626,7 @@ async fn send_operator_tx(
         .unwrap_or_else(|| "0x".to_string());
 
     let meta_tx = MetaTransaction {
+        witness: witness.cloned(),
         authorization_list: None,
         gas_kind: crate::chain::gas_ceiling::GasKind::PaymentOperator,
         to: target,
@@ -1657,12 +1684,8 @@ async fn send_operator_tx(
                     "operator call failed; could not read code at the operator address"
                 ),
             }
-            return Err(OperatorError::ContractCall(format!(
-                "{}{}",
-                not_sent_prefix(&e),
-                crate::redact::scrub_urls(&format!(
-                    "{e:?} (operator={target}, selector={selector})"
-                ))
+            return Err(OperatorError::ContractCall(crate::redact::scrub_urls(
+                &format!("{e:?} (operator={target}, selector={selector})"),
             )));
         }
     };

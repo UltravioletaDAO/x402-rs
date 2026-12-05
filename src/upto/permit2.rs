@@ -240,7 +240,10 @@ fn validate_offchain(request: &UptoRequest) -> Result<(), UptoError> {
         })?;
         let asset_addr = parse_address(&accepted.asset)?;
         let asset_mixed: MixedAddress = asset_addr.into();
-        if !is_supported_asset(network_enum, &asset_mixed) {
+        // A Permit2-only `exact` token (CAUD) is not an `upto` asset.
+        if !is_supported_asset(network_enum, &asset_mixed)
+            || crate::network::permit2_only_token(network_enum, &asset_mixed).is_some()
+        {
             return Err(UptoError::InvalidPayload(format!(
                 "unsupported_asset: network={}, asset={}",
                 accepted.network, accepted.asset
@@ -333,16 +336,10 @@ fn validate_offchain(request: &UptoRequest) -> Result<(), UptoError> {
 /// verification would "pass" simulation and settlement would return
 /// `success=true` with a tx hash while transferring no tokens.
 async fn assert_proxy_deployed(provider: &EvmProvider) -> Result<(), UptoError> {
-    let code = provider
-        .inner()
-        .get_code_at(UPTO_PERMIT2_PROXY_ADDRESS)
+    let has_code = crate::permit2::has_code(provider.inner(), UPTO_PERMIT2_PROXY_ADDRESS)
         .await
-        .map_err(|e| {
-            UptoError::ContractCall(crate::redact::scrub_urls(&format!(
-                "eth_getCode failed: {e}"
-            )))
-        })?;
-    if code.is_empty() {
+        .map_err(|e| UptoError::ContractCall(e.0))?;
+    if !has_code {
         return Err(UptoError::VerificationFailed(format!(
             "x402UptoPermit2Proxy {UPTO_PERMIT2_PROXY_ADDRESS:#x} has no code on this network; the upto scheme is unavailable here until the CREATE2 deployment is replayed"
         )));
@@ -357,14 +354,9 @@ async fn check_permit2_allowance(
     payer: Address,
     required: U256,
 ) -> Result<(), UptoError> {
-    let call = abi::allowanceCall {
-        owner: payer,
-        spender: PERMIT2_ADDRESS,
-    };
-
-    let result = eth_call(provider, token, &call).await?;
-    let allowance = abi::allowanceCall::abi_decode_returns(&result)
-        .map_err(|e| UptoError::ContractCall(format!("decode allowance: {e}")))?;
+    let allowance = crate::permit2::permit2_allowance(provider.inner(), token, payer)
+        .await
+        .map_err(|e| UptoError::ContractCall(e.0))?;
 
     if allowance < required {
         return Err(UptoError::InsufficientAllowance {
@@ -384,11 +376,9 @@ async fn check_token_balance(
     payer: Address,
     required: U256,
 ) -> Result<(), UptoError> {
-    let call = abi::balanceOfCall { account: payer };
-
-    let result = eth_call(provider, token, &call).await?;
-    let balance = abi::balanceOfCall::abi_decode_returns(&result)
-        .map_err(|e| UptoError::ContractCall(format!("decode balanceOf: {e}")))?;
+    let balance = crate::permit2::token_balance(provider.inner(), token, payer)
+        .await
+        .map_err(|e| UptoError::ContractCall(e.0))?;
 
     if balance < required {
         return Err(UptoError::InsufficientBalance {
@@ -600,25 +590,6 @@ where
     }
 }
 
-/// Make an eth_call (view function) against a contract.
-async fn eth_call(
-    provider: &EvmProvider,
-    target: Address,
-    call: &impl SolCall,
-) -> Result<Bytes, UptoError> {
-    let calldata = call.abi_encode();
-
-    let tx = TransactionRequest::default()
-        .with_to(target)
-        .with_input(Bytes::from(calldata));
-
-    let result = provider.inner().call(tx).await.map_err(|e| {
-        UptoError::ContractCall(crate::redact::scrub_urls(&format!("eth_call failed: {e}")))
-    })?;
-
-    Ok(result)
-}
-
 #[cfg(test)]
 mod payee_tests {
     use super::*;
@@ -688,6 +659,25 @@ mod payee_tests {
             refusal.contains("paymentPayload.accepted.payTo"),
             "{refusal}"
         );
+    }
+
+    /// A Permit2-only `exact` token (CAUD on Polygon) is not an `upto`
+    /// asset, though it is on Polygon's allow-list.
+    #[test]
+    fn caud_is_not_an_upto_asset() {
+        const CAUD: &str = "0xB1EF313E3119e13f827E14D7c90E03180ac828ed";
+        let mut body = serde_json::to_value(request(SELLER, SELLER, SELLER)).unwrap();
+        body["paymentPayload"]["accepted"]["network"] = json!("eip155:137");
+        body["paymentPayload"]["accepted"]["asset"] = json!(CAUD);
+        body["paymentRequirements"]["network"] = json!("eip155:137");
+        body["paymentRequirements"]["asset"] = json!(CAUD);
+        body["paymentPayload"]["payload"]["permit2Authorization"]["permitted"]["token"] =
+            json!(CAUD);
+        let request: UptoRequest = serde_json::from_value(body).unwrap();
+        let refusal = validate_offchain(&request)
+            .expect_err("CAUD was taken as an upto asset")
+            .to_string();
+        assert!(refusal.contains("unsupported_asset"), "{refusal}");
     }
 
     /// The same payee in another letter case is the same payee.

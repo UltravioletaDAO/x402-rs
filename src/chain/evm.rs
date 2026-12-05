@@ -1816,6 +1816,11 @@ where
     /// - [`FacilitatorLocalError::InsufficientFunds`] / `FacilitatorLocalError::InsufficientValue` on balance/value checks.
     /// - [`FacilitatorLocalError::ContractCall`] if on-chain calls revert.
     async fn verify(&self, request: &VerifyRequest) -> Result<VerifyResponse, Self::Error> {
+        // `exact` with `assetTransferMethod: "permit2"`: its own checks and
+        // its own settlement contract (`crate::permit2::exact`).
+        if let ExactPaymentPayload::EvmPermit2(permit2) = &request.payment_payload.payload {
+            return crate::permit2::exact::verify(self, request, permit2).await;
+        }
         let payload = &request.payment_payload;
         let requirements = &request.payment_requirements;
         let (contract, payment, eip712_domain) =
@@ -1979,6 +1984,9 @@ where
     /// Propagates [`FacilitatorLocalError::ContractCall`] on deployment or transfer failures
     /// and all prior validation errors.
     async fn settle(&self, request: &SettleRequest) -> Result<SettleResponse, Self::Error> {
+        if let ExactPaymentPayload::EvmPermit2(permit2) = &request.payment_payload.payload {
+            return crate::permit2::exact::settle(self, request, permit2).await;
+        }
         let payload = &request.payment_payload;
         let requirements = &request.payment_requirements;
         let (contract, payment, eip712_domain) =
@@ -2288,7 +2296,7 @@ const PROOF_BLOCK_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// proof carries a failure. Never an error either -- the transfer is already
 /// confirmed and the settle must say so.
 #[allow(clippy::too_many_arguments)]
-async fn create_proof_of_payment<R: Provider>(
+pub(crate) async fn create_proof_of_payment<R: Provider>(
     rpc: &R,
     receipt: &TransactionReceipt,
     requirements: &PaymentRequirements,
@@ -2779,6 +2787,12 @@ async fn assert_valid_payment<P: Provider>(
             #[cfg(feature = "hedera")]
             ExactPaymentPayload::Hedera(_) => return Err(FacilitatorLocalError::UnsupportedNetwork(None)),
         ExactPaymentPayload::Evm(payload) => payload,
+        // Routed to `crate::permit2::exact` by `verify`/`settle` before this.
+        ExactPaymentPayload::EvmPermit2(_) => {
+            return Err(FacilitatorLocalError::DecodingError(
+                "a Permit2 payload is not an EIP-3009 authorization".to_string(),
+            ));
+        }
         ExactPaymentPayload::Solana(_) => {
             return Err(FacilitatorLocalError::UnsupportedNetwork(None));
         }
@@ -2853,6 +2867,19 @@ async fn assert_valid_payment<P: Provider>(
     // payload cannot trick the facilitator into invoking
     // `transferWithAuthorization` on a token we did not pre-approve.
     crate::chain::assert_supported_asset(chain.network, Some(payer.into()), &requirements.asset)?;
+    // A Permit2-only token (CAUD) has no `transferWithAuthorization`: refused
+    // here, before `assert_domain` would ask the token for an EIP-712 domain
+    // it does not have.
+    if crate::network::permit2_only_token(chain.network, &requirements.asset).is_some() {
+        return Err(FacilitatorLocalError::Refused {
+            payer: payer.into(),
+            code: crate::permit2::exact::UNSUPPORTED_TRANSFER_METHOD,
+            detail: format!(
+                "{} on {} moves through Permit2 only (assetTransferMethod \"permit2\")",
+                requirements.asset, chain.network
+            ),
+        });
+    }
 
     let asset_address = requirements
         .asset

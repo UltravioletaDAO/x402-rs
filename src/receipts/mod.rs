@@ -222,7 +222,8 @@ pub fn commitment(domain: &str, value: &Value) -> Result<String> {
 /// The EVM side of the rail, one matrix for its announcement (`capability`),
 /// its admission (`admits`) and its normalization (`initial`): the tokens
 /// `/supported` lists for the `exact` kind of an EVM network
-/// (`network::exact_payment_tokens`, ERC-3009 deployments only), on the
+/// (`network::exact_payment_tokens`, ERC-3009 deployments only: a Permit2-only
+/// token such as CAUD is not on the rail), on the
 /// networks where production publishes that kind (`exactServed` in
 /// `config/supported_tokens.json`, which leaves out Ethereum Sepolia and the
 /// EVM variants nothing serves). Empty for any other network.
@@ -236,6 +237,9 @@ pub fn evm_exact_tokens(network: Network) -> Vec<crate::types::SupportedTokenInf
         return Vec::new();
     }
     crate::network::exact_payment_tokens(network)
+        .into_iter()
+        .filter(|token| token.asset_transfer_method.is_none())
+        .collect()
 }
 
 /// `capability()` lists exactly these networks.
@@ -254,9 +258,14 @@ fn admits(request: &VerifyRequest) -> bool {
         return false;
     }
     match NetworkFamily::from(network) {
-        NetworkFamily::Evm => evm_exact_tokens(network)
-            .iter()
-            .any(|token| token.address == terms.asset),
+        // An ERC-3009 authorization only: the rail's replay and expiry
+        // bookkeeping (`authorization`, `evm_authorization`) reads one.
+        NetworkFamily::Evm => {
+            matches!(request.payment_payload.payload, ExactPaymentPayload::Evm(_))
+                && evm_exact_tokens(network)
+                    .iter()
+                    .any(|token| token.address == terms.asset)
+        }
         _ => true,
     }
 }

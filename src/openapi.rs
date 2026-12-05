@@ -600,6 +600,8 @@ Submits a verified payment authorization to the blockchain for settlement.
 2. Calls `transferWithAuthorization` on the token contract
 3. Returns transaction hash on success
 
+**Exact with Permit2 (`extra.assetTransferMethod: "permit2"`, x402 v2 only):** for a token without ERC-3009, which `/supported` lists with `"assetTransferMethod": "permit2"`, the payload is `{signature, permit2Authorization: {from, permitted: {token, amount}, spender, nonce, deadline, witness: {to, validAfter}}}`. `spender` must be the `x402ExactPermit2Proxy` (`0x402085c248EeA27D92E8b30b2C58ed07f9E20001`), `witness.to` the `payTo`, `permitted.token` the `asset`, and `permitted.amount` exactly the required amount. `/verify` checks the EIP-712 signature (an EOA's, recovering `from`), the deadline and `validAfter`, that the Permit2 nonce is unspent, and the payer's allowance to Permit2 and balance; `/settle` calls the proxy's `settle`, which moves exactly the signed amount to the signed recipient. A refusal is `isValid: false` with a token such as `permit2_allowance_required`, `invalid_permit2_spender`, `permit2_amount_mismatch` or `permit2_invalid_nonce`.
+
 **Response `network`:** an x402 v2 `exact` request is answered with the chain's CAIP-2 id (`eip155:8453`, `stellar:testnet`), as the v2 `SettlementResponse` names it; an x402 v1 request with its v1 name (`base`). An idempotent replay answers the bytes of the settle it replays.
 
 **Upto Settlement (scheme: "upto"):**
@@ -1078,7 +1080,7 @@ async fn path_escrow_state() {}
 Returns all supported payment kinds (network + scheme + version combinations).
 
 **Schemes:** every one of them is advertised under BOTH ways of naming a chain (v1 and v2 formats).
-- `exact` - Direct EIP-3009 payment settlement
+- `exact` - Direct EIP-3009 payment settlement; a token listed with `"assetTransferMethod": "permit2"` is paid through Permit2 and the `x402ExactPermit2Proxy` instead (x402 v2 only)
 - `upto` - Permit2-based variable amount settlement. Client authorizes a max amount; server settles actual usage (<= max). Ideal for usage-based pricing (LLM tokens, bandwidth, metered APIs).
 - `escrow` / `commerce` - x402r PaymentOperator escrow
 - `fhe_transfer` - FHE encrypted transfer via Zama
@@ -1163,7 +1165,7 @@ One row per network `/supported` serves, with what a network picker needs and `/
 - `family`: `evm`, `svm`, `near`, `stellar`, `algorand`, `sui`, `xrpl` or `hedera`. `chainId` is the EVM chain id, `null` elsewhere.
 - `explorer`: `{base, tx, address}`, where `tx` and `address` are templates with a `{tx}` / `{address}` placeholder. Substitute a URL-encoded value.
 - `icon`: absolute URL of a PNG this facilitator serves.
-- `tokens[]`: `{symbol, address, decimals, eip712, usdPegged, icon}`. `eip712` is the `{name, version}` domain `/verify` resolves for that EVM deployment (`null` off EVM); `usdPegged` is false for EURC and XRP; `icon` is `null` where no image exists (XRP).
+- `tokens[]`: `{symbol, address, decimals, eip712, usdPegged, icon}`. `eip712` is the `{name, version}` domain `/verify` resolves for that EVM deployment (`null` off EVM); `usdPegged` is false for EURC and XRP; `icon` is `null` where no image exists (XRP); `assetTransferMethod` appears only on a token paid through Permit2 (`"permit2"`: CAUD on Polygon), as `/supported` publishes it.
 
 Only the presentation (names, icons, explorers, `usdPegged`) comes from `config/supported_tokens.json` in the repository, compiled into the binary. A served network it does not describe still gets its row, with `explorer` and `icon` null, rather than disappearing. Cached for five minutes. `/supported` itself is unchanged: it is protocol, and this is not.
 "#,

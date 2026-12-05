@@ -195,6 +195,10 @@ impl PaymentTerm {
 /// refuses that body with.
 pub const ACCEPTED_REQUIREMENTS_MISMATCH: &str = "accepted_payment_requirements_mismatch";
 
+/// The code of the `400` for a Permit2 `exact` payload in an x402 v1 body:
+/// the spec defines `assetTransferMethod: "permit2"` for v2 only.
+pub const PERMIT2_REQUIRES_V2: &str = "permit2_requires_x402_v2";
+
 // ============================================================================
 // PaymentRequirements v1 -> v2 conversion
 // ============================================================================
@@ -833,20 +837,22 @@ impl VerifyRequestV2 {
 }
 
 // ============================================================================
-// x402 Foundation `exact` request on Stellar and Sui
+// x402 Foundation `exact` request on Stellar, Sui and EVM Permit2
 // ============================================================================
 
 /// A v2 verify or settle body carrying the `payload` the x402 Foundation
-/// specifies for Stellar (`specs/schemes/exact/scheme_exact_stellar.md`) or Sui
-/// (`specs/schemes/exact/scheme_exact_sui.md`).
+/// specifies for Stellar (`specs/schemes/exact/scheme_exact_stellar.md`), Sui
+/// (`specs/schemes/exact/scheme_exact_sui.md`) or an EVM asset moved through
+/// Permit2 (`specs/schemes/exact/scheme_exact_evm.md`).
 ///
-/// The untagged [`ExactPaymentPayload`] cannot tell those payloads apart by
+/// The untagged [`ExactPaymentPayload`] cannot tell the first two apart by
 /// their shape: Stellar's `{"transaction"}` and Sui's
 /// `{"signature","transaction"}` both read as the Solana payload. So the
 /// network decides, as it does for the native Hedera envelope: this variant
-/// claims a body only when `paymentPayload.accepted.network` is a Stellar or
-/// Sui CAIP-2 id AND its `payload` carries exactly the spec's keys. Any other
-/// body, every Stellar and Sui body in the shapes read before included, fails
+/// claims a body only when `paymentPayload.accepted.network` is a Stellar,
+/// Sui or EVM CAIP-2 id AND its `payload` carries exactly the spec's keys
+/// (`{"permit2Authorization","signature"}` on EVM). Any other body, every
+/// Stellar, Sui and EIP-3009 body in the shapes read before included, fails
 /// here and is read by the variants after it, unchanged.
 ///
 /// The seller's terms come from `paymentRequirements` (the spec's request) or
@@ -894,7 +900,7 @@ impl SpecV2Request {
                 .get("x402Version")
                 .is_some_and(|v| v.as_u64() != Some(2))
         {
-            return Err("the x402 Foundation Stellar and Sui payloads are x402 v2".into());
+            return Err("the x402 Foundation Stellar, Sui and Permit2 payloads are x402 v2".into());
         }
         let accepted: PaymentRequirementsV2 = serde_json::from_value(
             payment_payload
@@ -929,7 +935,25 @@ impl SpecV2Request {
                     transaction: fields[1].to_string(),
                 })
             }
-            _ => return Err("not a Stellar or Sui network".into()),
+            network
+                if matches!(
+                    crate::network::NetworkFamily::from(network),
+                    crate::network::NetworkFamily::Evm
+                ) =>
+            {
+                // Only the spec's Permit2 payload: an EIP-3009 one, or one
+                // carrying both authorizations, keeps the variants after this.
+                let mut keys: Vec<&str> = payload.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                if keys != ["permit2Authorization", "signature"] {
+                    return Err("not the spec's EVM Permit2 payload".into());
+                }
+                ExactPaymentPayload::EvmPermit2(
+                    serde_json::from_value(serde_json::Value::Object(payload.clone()))
+                        .map_err(|e| e.to_string())?,
+                )
+            }
+            _ => return Err("not a Stellar, Sui or EVM network".into()),
         };
         let parse_requirements = |value: &serde_json::Value| {
             serde_json::from_value::<PaymentRequirementsV2>(value.clone())
@@ -1012,9 +1036,10 @@ impl Serialize for SpecV2Request {
 pub enum VerifyRequestEnvelope {
     #[cfg(feature = "hedera")]
     Hedera(crate::chain::hedera::wire::HederaRequest),
-    /// The x402 Foundation `exact` payload on Stellar or Sui. Before every
-    /// variant that would read its `payload` as the Solana one; it claims
-    /// nothing else (see [`SpecV2Request`]).
+    /// The x402 Foundation `exact` payload on Stellar or Sui, or an EVM one
+    /// moved through Permit2. Before every variant that would read its
+    /// `payload` as another one; it claims nothing else (see
+    /// [`SpecV2Request`]).
     SpecV2(SpecV2Request),
     /// x402r nested format (Ali's SDK) - paymentPayload.payload.authorization
     /// MUST be first to try parsing nested format before standard v2
@@ -1074,7 +1099,10 @@ impl VerifyRequestEnvelope {
             #[cfg(feature = "hedera")]
             VerifyRequestEnvelope::Hedera(req) => Ok(req.request.clone()),
             VerifyRequestEnvelope::SpecV2(req) => req.to_v1(),
-            VerifyRequestEnvelope::V1(req) => Ok(req.clone()),
+            VerifyRequestEnvelope::V1(req) => match req.payment_payload.payload {
+                ExactPaymentPayload::EvmPermit2(_) => Err(NetworkParseError::Permit2RequiresV2),
+                _ => Ok(req.clone()),
+            },
             VerifyRequestEnvelope::V2(req) => req.to_v1(),
             VerifyRequestEnvelope::X402r(req) => req.to_v1(),
             VerifyRequestEnvelope::X402rNested(req) => req.to_v1(),
@@ -1309,6 +1337,12 @@ pub enum NetworkParseError {
         field = .0.wire_name()
     )]
     RequirementsMismatch(PaymentTerm),
+    #[error(
+        "{code}: an exact payload with permit2Authorization is defined for x402 v2 only; \
+         send it in a v2 body (paymentPayload.accepted or a top-level accepted)",
+        code = PERMIT2_REQUIRES_V2
+    )]
+    Permit2RequiresV2,
 }
 
 impl NetworkParseError {
@@ -1317,9 +1351,13 @@ impl NetworkParseError {
     /// `code` and the `field` it names.
     pub fn refusal_body(&self, error: String) -> serde_json::Value {
         let mut body = serde_json::json!({ "error": error });
-        if let NetworkParseError::RequirementsMismatch(term) = self {
-            body["code"] = ACCEPTED_REQUIREMENTS_MISMATCH.into();
-            body["field"] = term.wire_name().into();
+        match self {
+            NetworkParseError::RequirementsMismatch(term) => {
+                body["code"] = ACCEPTED_REQUIREMENTS_MISMATCH.into();
+                body["field"] = term.wire_name().into();
+            }
+            NetworkParseError::Permit2RequiresV2 => body["code"] = PERMIT2_REQUIRES_V2.into(),
+            _ => {}
         }
         body
     }
@@ -3402,6 +3440,103 @@ mod spec_v2_request_tests {
         assert!(matches!(
             read_as_v2(v2_body(&declared)),
             ExactPaymentPayload::Sui(_)
+        ));
+    }
+
+    /// The x402 Foundation EVM `exact` request whose asset moves through
+    /// Permit2 (CAUD on Polygon), built here with test values.
+    fn permit2_spec_body() -> Value {
+        let caud = "0xB1EF313E3119e13f827E14D7c90E03180ac828ed";
+        let terms = json!({
+            "scheme": "exact", "network": "eip155:137",
+            "asset": "0xB1EF313E3119e13f827E14D7c90E03180ac828ed",
+            "amount": "1500000", "payTo": "0x2222222222222222222222222222222222222222",
+            "maxTimeoutSeconds": 120,
+            "extra": {"assetTransferMethod": "permit2", "name": "Cloud AUD", "decimals": 8}
+        });
+        json!({
+            "x402Version": 2,
+            "paymentPayload": {
+                "x402Version": 2,
+                "resource": {"url": "https://seller.example/paid", "description": "", "mimeType": "application/json"},
+                "accepted": terms,
+                "payload": {
+                    "signature": format!("0x{}", "11".repeat(65)),
+                    "permit2Authorization": {
+                        "from": "0x1111111111111111111111111111111111111111",
+                        "permitted": {"token": caud, "amount": "1500000"},
+                        "spender": "0x402085c248EeA27D92E8b30b2C58ed07f9E20001",
+                        "nonce": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+                        "deadline": "1900000000",
+                        "witness": {"to": "0x2222222222222222222222222222222222222222", "validAfter": "0"}
+                    }
+                }
+            },
+            "paymentRequirements": terms
+        })
+    }
+
+    /// The spec's Permit2 request is claimed, with the seller's terms and the
+    /// largest uint256 nonce read whole.
+    #[test]
+    fn the_spec_permit2_body_is_claimed_with_the_sellers_terms() {
+        let request = match envelope(permit2_spec_body()) {
+            VerifyRequestEnvelope::SpecV2(request) => request.to_v1().unwrap(),
+            other => panic!("not claimed: {other:?}"),
+        };
+        assert_eq!(request.payment_payload.network, Network::Polygon);
+        let ExactPaymentPayload::EvmPermit2(permit2) = &request.payment_payload.payload else {
+            panic!("not read as Permit2: {:?}", request.payment_payload.payload);
+        };
+        assert_eq!(
+            permit2.permit2_authorization.nonce.to_string(),
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        );
+        assert_eq!(
+            request.payment_requirements.pay_to.to_string(),
+            "0x2222222222222222222222222222222222222222"
+        );
+        assert_eq!(
+            request.payment_requirements.max_amount_required,
+            TokenAmount::from(1_500_000u64)
+        );
+    }
+
+    /// An EIP-3009 payload in the same envelope, or one carrying both
+    /// authorizations, is not claimed here: the variants after read it as
+    /// before.
+    #[test]
+    fn an_eip3009_spec_body_on_evm_is_not_claimed() {
+        let authorization = json!({
+            "from": "0x1111111111111111111111111111111111111111",
+            "to": "0x2222222222222222222222222222222222222222",
+            "value": "1500000", "validAfter": "0", "validBefore": "1900000000",
+            "nonce": format!("0x{}", "ab".repeat(32))
+        });
+        let mut eip3009 = permit2_spec_body();
+        eip3009["paymentPayload"]["payload"] =
+            json!({"signature": format!("0x{}", "11".repeat(65)), "authorization": authorization});
+        let mut both = permit2_spec_body();
+        both["paymentPayload"]["payload"]["authorization"] = authorization;
+        for body in [eip3009, both] {
+            assert!(serde_json::from_value::<VerifyRequestEnvelope>(body)
+                .map_or(true, |e| !matches!(e, VerifyRequestEnvelope::SpecV2(_))));
+        }
+    }
+
+    /// The buyer's copy naming another recipient than the seller's terms is
+    /// refused, never settled to either.
+    #[test]
+    fn a_permit2_buyer_copy_naming_another_payee_is_refused() {
+        let mut body = permit2_spec_body();
+        body["paymentPayload"]["accepted"]["payTo"] =
+            json!("0x3333333333333333333333333333333333333333");
+        let VerifyRequestEnvelope::SpecV2(request) = envelope(body) else {
+            panic!("not claimed");
+        };
+        assert!(matches!(
+            request.to_v1(),
+            Err(NetworkParseError::RequirementsMismatch(PaymentTerm::PayTo))
         ));
     }
 }

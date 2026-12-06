@@ -1187,6 +1187,7 @@ fn failure_category(debug: &str) -> &'static str {
         "UnsupportedNetwork" => "unsupported_network",
         "UnsupportedAsset" => "invalid_asset",
         "RecipientNotRegistered" => "recipient_not_registered",
+        "Refused" => "payment_refused",
         "NetworkMismatch" => "network_mismatch",
         "SchemeMismatch" => "scheme_mismatch",
         "ReceiverMismatch" => "receiver_mismatch",
@@ -6098,6 +6099,21 @@ where
                 evm_payload.signature
             );
         }
+        crate::types::ExactPaymentPayload::EvmPermit2(permit2) => {
+            let auth = &permit2.permit2_authorization;
+            debug!("  - payload type: EVM Permit2");
+            debug!("  - permit2Authorization.from: {}", auth.from);
+            debug!(
+                "  - permit2Authorization.permitted: {} of {}",
+                auth.permitted.amount, auth.permitted.token
+            );
+            debug!("  - permit2Authorization.spender: {}", auth.spender);
+            debug!("  - permit2Authorization.witness.to: {}", auth.witness.to);
+            debug!(
+                "  - permit2Authorization.deadline: {}, witness.validAfter: {}",
+                auth.deadline, auth.witness.valid_after
+            );
+        }
         crate::types::ExactPaymentPayload::Solana(solana_payload) => {
             debug!("  - payload type: Solana");
             debug!(
@@ -6562,6 +6578,12 @@ impl IntoResponse for FacilitatorLocalError {
                 Json(invalid_because(payer, "recipient_not_registered")),
             )
                 .into_response(),
+            // A verdict with its own token (a Permit2 `exact` payment: wrong
+            // spender, recipient, amount, nonce, allowance...). Only the
+            // token ships; the detail stays in the log.
+            FacilitatorLocalError::Refused { payer, code, .. } => {
+                (StatusCode::OK, Json(invalid_because(payer, code))).into_response()
+            }
             FacilitatorLocalError::ContractCall(ref e) => {
                 // Opaque external error to avoid leaking RPC URLs / revert reasons / API keys
                 // that appear in alloy RpcError messages. Full detail logged server-side.
@@ -21249,7 +21271,41 @@ mod rejection_reason_tests {
                 "recipient_not_registered",
                 FacilitatorLocalError::RecipientNotRegistered(payer(), "hourly_cap".to_string()),
             ),
+            (
+                crate::permit2::exact::ALLOWANCE_REQUIRED,
+                FacilitatorLocalError::Refused {
+                    payer: payer(),
+                    code: crate::permit2::exact::ALLOWANCE_REQUIRED,
+                    detail: "allowance to Permit2 is 0".to_string(),
+                },
+            ),
         ]
+    }
+
+    /// A Permit2 refusal is a verdict: `200 isValid:false`, its token as the
+    /// reason, the payer named, and its detail (amounts, addresses) kept out
+    /// of the body and out of the published category.
+    #[tokio::test]
+    async fn a_permit2_refusal_answers_its_token_and_nothing_else() {
+        let err = FacilitatorLocalError::Refused {
+            payer: payer(),
+            code: crate::permit2::exact::RECIPIENT_MISMATCH,
+            detail: "witness.to 0x00000000000000000000000000000000000000AA is not payTo".into(),
+        };
+        assert_eq!(failure_category(&format!("{err:?}")), "payment_refused");
+        let body = reject(err).await;
+        assert_eq!(body["isValid"], serde_json::json!(false), "{body}");
+        assert_eq!(
+            body["invalidReason"],
+            serde_json::json!(crate::permit2::exact::RECIPIENT_MISMATCH),
+            "{body}"
+        );
+        assert_eq!(
+            body["payer"],
+            serde_json::json!(payer().to_string()),
+            "{body}"
+        );
+        assert!(!body.to_string().contains("witness.to"), "{body}");
     }
 
     /// Discriminant by cause: each one names itself.
@@ -21320,7 +21376,7 @@ mod rejection_reason_tests {
                 panic!("`{first}` and `{name}` both answer `{token}`");
             }
         }
-        assert_eq!(seen.len(), 9, "one row per cause");
+        assert_eq!(seen.len(), 10, "one row per cause");
     }
 
     /// The defect that made the field useless rather than merely coarse.

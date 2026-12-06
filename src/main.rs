@@ -94,6 +94,7 @@ mod networks_json;
 mod nonce_store;
 mod openapi;
 mod payment_operator;
+mod permit2;
 mod provider_cache;
 mod rate_policy;
 mod readiness;

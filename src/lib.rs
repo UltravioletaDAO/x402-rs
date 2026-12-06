@@ -55,6 +55,7 @@ pub mod network;
 pub mod networks_json;
 pub mod nonce_store;
 pub mod payment_operator;
+pub mod permit2;
 pub mod provider_cache;
 pub mod rate_policy;
 pub mod readiness;

@@ -46,6 +46,12 @@ mod tests {
 
     #[test]
     fn test_is_enabled() {
+        // ENABLE_UPTO is process-global: hold the lock every test that sets
+        // it takes, so a parallel run cannot switch it off under one of them.
+        let _flags = crate::payment_operator::test_rpc::ESCROW_FLAGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
         // Default should be disabled
         env::remove_var("ENABLE_UPTO");
         assert!(!is_enabled());

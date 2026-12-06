@@ -1034,10 +1034,36 @@ fn capability_lists_exactly_the_supported_networks() {
     assert_eq!(listed, independent);
 }
 
+/// The rail keeps an ERC-3009 authorization's nonce and expiry: a Permit2
+/// payload is not admitted, even naming a token the rail takes.
+#[test]
+fn a_permit2_payload_is_not_admitted_to_the_rail() {
+    let case = evm_matrix()
+        .into_iter()
+        .find(|case| case.network == Network::Base)
+        .expect("Base is on the rail");
+    let eip3009: VerifyRequest = serde_json::from_slice(&case.v1(1)).unwrap();
+    assert!(admits(&eip3009), "the EIP-3009 twin is admitted");
+    let mut body: Value = serde_json::from_slice(&case.v1(1)).unwrap();
+    body["paymentPayload"]["payload"] = json!({
+        "signature": format!("0x{}", "11".repeat(65)),
+        "permit2Authorization": {
+            "from": "0x1111111111111111111111111111111111111111",
+            "permitted": {"token": case.asset(), "amount": "1000"},
+            "spender": "0x402085c248EeA27D92E8b30b2C58ed07f9E20001",
+            "nonce": "1", "deadline": "2000000000",
+            "witness": {"to": "0x2222222222222222222222222222222222222222", "validAfter": "0"}
+        }
+    });
+    let permit2: VerifyRequest = serde_json::from_value(body).unwrap();
+    assert!(!admits(&permit2));
+}
+
 /// The EVM matrix is the one production already serves, announced, admitted
 /// and normalized as one. Its tokens are checked against the ones
 /// `config/supported_tokens.json` presents for every EVM network (tied to
-/// `/supported` by `networks_json`), not against the function under test.
+/// `/supported` by `networks_json`), not against the function under test,
+/// less the Permit2-only tokens (CAUD), which the rail does not take.
 /// Every token of every network is admitted in x402 v1 and v2, and its receipt
 /// names the CAIP-2 network and carries the lowercase asset and payTo and the
 /// token's own decimals.
@@ -1056,6 +1082,10 @@ fn every_evm_exact_token_is_announced_admitted_and_normalized() {
                 .unwrap()
                 .iter()
                 .map(move |symbol| (name.clone(), symbol.as_str().unwrap().to_owned()))
+        })
+        .filter(|(_, symbol)| {
+            let token: TokenType = serde_json::from_value(Value::from(symbol.as_str())).unwrap();
+            !crate::network::PERMIT2_ONLY_TOKENS.contains(&token)
         })
         .collect();
     let matrix = evm_matrix();

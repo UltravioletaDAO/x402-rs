@@ -1,5 +1,76 @@
 # Changelog
 
+## [2.61.0] - 2026-12-05
+
+### exact: Permit2 asset transfer method on EVM
+
+- `/verify` and `/settle` read the x402 v2 `exact` EVM payload whose asset
+  moves through Permit2 (`extra.assetTransferMethod: "permit2"`, x402
+  Foundation `specs/schemes/exact/scheme_exact_evm.md`): `signature` plus
+  `permit2Authorization {from, permitted {token, amount}, spender, nonce,
+  deadline, witness {to, validAfter}}`. Such a body answered `400
+  invalid_request_body` ("data did not match any variant of untagged enum
+  VerifyRequestEnvelope"). Both the spec's request (`paymentPayload` with
+  `resource` and `accepted`, beside `paymentRequirements`) and this
+  facilitator's own v2 shape (`resource` and `accepted` at the top level) are
+  read; the spec's is claimed only on an EVM network and only when its
+  `payload` carries exactly `signature` and `permit2Authorization`. Every
+  payload shape read before still reads the same; the new one needs
+  `permit2Authorization`, which none of them has.
+- Verify, before any RPC: network and scheme, the proxy listed on the
+  network, the asset on the network's allow-list and Permit2-only, `permitted.token` is the `asset`, `spender` is
+  the `x402ExactPermit2Proxy` (`0x402085c248EeA27D92E8b30b2C58ed07f9E20001`),
+  `witness.to` is the `payTo`, `permitted.amount` equals the required amount
+  and is not zero, `deadline` at least 6 s ahead, `validAfter` not in the
+  future, and the EIP-712 `PermitWitnessTransferFrom` signature (Permit2's
+  domain) recovering `from` (65 bytes, `v` 27/28, low `s`). Then on chain:
+  the proxy has code, the Permit2 nonce is unspent (`nonceBitmap`), the
+  payer's allowance to Permit2 and balance cover the amount, and the
+  settlement simulates. Refusals are `200 isValid:false` with the reference
+  implementations' tokens (`invalid_permit2_spender`,
+  `invalid_permit2_recipient_mismatch`, `permit2_amount_mismatch`,
+  `permit2_deadline_expired`, `permit2_not_yet_valid`,
+  `permit2_token_mismatch`, `invalid_permit2_signature`,
+  `permit2_invalid_nonce`, `permit2_allowance_required`,
+  `permit2_proxy_not_deployed`, `permit2_simulation_failed`,
+  `permit2_invalid_amount`).
+- Settle runs the same checks and sends the proxy's `settle(permit, owner,
+  witness, signature)` through the `exact` EVM send path (signer rotation,
+  nonce manager, gas estimate and the `exact` gas ceiling, writer lease). The
+  proxy moves exactly the signed amount to the signed recipient.
+- Scope: an EOA signature only (no EIP-1271/EIP-6492 on this path), no gas
+  sponsoring extensions (the payer approves Permit2 beforehand), x402 v2 only
+  (a v1 body carrying a Permit2 payload is `400 permit2_requires_x402_v2`),
+  and only for Permit2-only tokens: a Permit2 payload for an ERC-3009 token is
+  `unsupported_asset_transfer_method`.
+
+### CAUD on Polygon
+
+- CAUD (Cloud AUD, 1 CAUD = 1 AUD, `0xB1EF313E3119e13f827E14D7c90E03180ac828ed`,
+  8 decimals) joins Polygon's `exact` tokens. It has neither ERC-3009 nor
+  EIP-2612, so it is Permit2-only: `/supported` lists it with
+  `"assetTransferMethod": "permit2"` (a key absent from every other token),
+  only where the `exact` Permit2 proxy is listed and only on the network's
+  CAIP-2 entry (x402 v2: the v1 `polygon` entry, which no Permit2 payload can
+  pay, keeps its other tokens without it); `/networks.json` carries the same
+  `assetTransferMethod` on its entry. An EIP-3009 payload naming it is
+  refused before any RPC. The facilitator receipt rail stays ERC-3009 only.
+- `upto` takes CAUD on Polygon, where its proxy is deployed: its allow-list
+  is the network's, and every `upto` amount (the signed ceiling, the charge,
+  the allowance and balance reads, the settle call) is the token's own atomic
+  units, so 8 decimals pass through unconverted. A charge above the signed
+  ceiling is refused before anything is sent. `/supported` is unchanged for
+  `upto` (its kinds list no tokens).
+- `upto` screens its payer (`permit2Authorization.from`) and its recipient
+  (`witness.to`) against the compliance lists, on verify and on settle (a zero
+  charge included) and before anything is asked of the chain, through the
+  screening an `exact` EVM payment gets (`Facilitator::screen_evm_payment_parties`,
+  audit-logged with the token's symbol and atomic amount). A blocked party
+  answers `Address blocked: <reason>` in `upto`'s error shape; lists that
+  cannot be read refuse (`Compliance screening unavailable`).
+- `upto` reads the Permit2 allowance, the payer's balance and the proxy's code
+  through the shared `permit2` module; the move changes none of its answers.
+
 ## [2.60.3] - 2026-12-01
 
 ### /supported

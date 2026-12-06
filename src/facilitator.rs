@@ -98,6 +98,27 @@ pub trait Facilitator {
         async { Ok(None) }
     }
 
+    /// Whether an EVM payment from `payer` to `payee` may go through: the
+    /// screening an `exact` EVM payment gets in `verify` and `settle` (both
+    /// parties against the sanctions lists and the custom blacklist, logged
+    /// with `amount` in the token's atomic units and `currency`), for a scheme
+    /// routed around them. `upto` asks it before anything reaches the chain.
+    ///
+    /// `Ok(Some(reason))` when a list blocks either party or holds it for
+    /// review, `Err` when the lists could not be consulted. The default
+    /// screens nothing.
+    fn screen_evm_payment_parties(
+        &self,
+        payer: alloy::primitives::Address,
+        payee: alloy::primitives::Address,
+        amount: String,
+        currency: &str,
+        network: Network,
+    ) -> impl Future<Output = Result<Option<String>, Self::Error>> + Send {
+        let _ = (payer, payee, amount, currency, network);
+        async { Ok(None) }
+    }
+
     /// The one address that can settle an `upto` payment on this provider's
     /// network, which `/supported` announces as `extra.facilitatorAddress`.
     ///
@@ -162,6 +183,18 @@ impl<T: Facilitator> Facilitator for Arc<T> {
         address: &MixedAddress,
     ) -> impl Future<Output = Result<Option<String>, Self::Error>> + Send {
         self.as_ref().screen_recipient(address)
+    }
+
+    fn screen_evm_payment_parties(
+        &self,
+        payer: alloy::primitives::Address,
+        payee: alloy::primitives::Address,
+        amount: String,
+        currency: &str,
+        network: Network,
+    ) -> impl Future<Output = Result<Option<String>, Self::Error>> + Send {
+        self.as_ref()
+            .screen_evm_payment_parties(payer, payee, amount, currency, network)
     }
 
     fn upto_settling_address(&self) -> Option<alloy::primitives::Address> {

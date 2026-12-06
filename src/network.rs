@@ -2642,8 +2642,8 @@ pub fn supported_tokens_for_network(network: Network) -> Vec<TokenType> {
 /// The tokens `exact` moves through Permit2 and through nothing else
 /// (`assetTransferMethod: "permit2"`, [`crate::permit2::exact`]): their
 /// contracts have neither EIP-3009 nor EIP-2612. An EIP-3009 payload naming
-/// one is refused before anything is asked of the chain, and `upto` does not
-/// take them.
+/// one is refused before anything is asked of the chain. `upto`, which moves
+/// every token through Permit2, takes them like any other allow-listed token.
 pub const PERMIT2_ONLY_TOKENS: &[TokenType] = &[TokenType::Caud];
 
 /// The Permit2-only token deployed at `asset` on `network`, if it is one.
@@ -2750,7 +2750,7 @@ pub fn supported_asset_addresses(network: Network) -> Vec<MixedAddress> {
         addrs.push(d.0.asset.address.clone());
     }
     // Permit2-only: `exact` refuses an EIP-3009 payload for it
-    // (`permit2_only_token`) and `upto` does not take it.
+    // (`permit2_only_token`); `upto` takes it like any Permit2 token.
     if let Some(d) = CAUDDeployment::by_network(network) {
         addrs.push(d.0.asset.address.clone());
     }

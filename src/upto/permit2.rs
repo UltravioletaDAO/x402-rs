@@ -13,6 +13,7 @@ use tracing::{debug, info, instrument, warn};
 
 use crate::chain::evm::{EvmProvider, MetaEvmProvider, MetaTransaction};
 use crate::chain::NetworkProvider;
+use crate::facilitator::Facilitator;
 use crate::network::{is_supported_asset, Network};
 use crate::provider_cache::{HasProviderMap, ProviderMap};
 use crate::types::MixedAddress;
@@ -27,12 +28,13 @@ use super::types::*;
 
 /// Verify an upto payment authorization.
 ///
-/// Validates off-chain constraints (scheme, amounts, addresses, time) and
+/// Validates off-chain constraints (scheme, amounts, addresses, time), screens
+/// the payer and the recipient against the compliance lists, and checks
 /// on-chain constraints (Permit2 allowance, balance, settlement simulation).
 #[instrument(skip_all, err)]
 pub async fn verify_upto<F>(body: &str, facilitator: &F) -> Result<serde_json::Value, UptoError>
 where
-    F: HasProviderMap,
+    F: Facilitator + HasProviderMap,
     F::Map: ProviderMap<Value = NetworkProvider>,
 {
     if !super::is_enabled() {
@@ -72,6 +74,10 @@ where
     let token = parse_address(&permit2_auth.permitted.token)?;
     let max_amount = parse_amount(&permit2_auth.permitted.amount)?;
 
+    // Compliance, before any RPC: the payer and the recipient, as `exact`
+    // screens them, logged with the signed ceiling.
+    screen_parties(facilitator, &request, network, max_amount).await?;
+
     // On-chain: the canonical proxy must actually exist on this chain.
     // /supported advertises upto for every EVM network, but the CREATE2
     // deployment is per-chain; without this guard the settlement simulation
@@ -109,7 +115,7 @@ where
 #[instrument(skip_all, err)]
 pub async fn settle_upto<F>(body: &str, facilitator: &F) -> Result<UptoSettleResponse, UptoError>
 where
-    F: HasProviderMap,
+    F: Facilitator + HasProviderMap,
     F::Map: ProviderMap<Value = NetworkProvider>,
 {
     if !super::is_enabled() {
@@ -148,6 +154,10 @@ where
             max: max_amount.to_string(),
         });
     }
+
+    // Compliance, before anything is settled (a zero charge included): the
+    // payer and the recipient, as `exact` screens them, logged with the charge.
+    screen_parties(facilitator, &request, network, actual_amount).await?;
 
     // Zero settlement - no on-chain transaction needed
     if actual_amount.is_zero() {
@@ -240,10 +250,11 @@ fn validate_offchain(request: &UptoRequest) -> Result<(), UptoError> {
         })?;
         let asset_addr = parse_address(&accepted.asset)?;
         let asset_mixed: MixedAddress = asset_addr.into();
-        // A Permit2-only `exact` token (CAUD) is not an `upto` asset.
-        if !is_supported_asset(network_enum, &asset_mixed)
-            || crate::network::permit2_only_token(network_enum, &asset_mixed).is_some()
-        {
+        // A Permit2-only `exact` token (CAUD on Polygon) is an `upto` asset
+        // like any other: `upto` moves every token through Permit2. Its
+        // amounts are the token's own atomic units here and on chain, so its
+        // 8 decimals are never converted (`eight_decimal_tests`).
+        if !is_supported_asset(network_enum, &asset_mixed) {
             return Err(UptoError::InvalidPayload(format!(
                 "unsupported_asset: network={}, asset={}",
                 accepted.network, accepted.asset
@@ -322,6 +333,44 @@ fn validate_offchain(request: &UptoRequest) -> Result<(), UptoError> {
 
     debug!("Off-chain validation passed for upto payment");
     Ok(())
+}
+
+// ============================================================================
+// Compliance
+// ============================================================================
+
+/// Refuse a payment whose payer (`permit2Authorization.from`) or recipient
+/// (`witness.to`, held to `payTo` by [`validate_offchain`]) a compliance list
+/// blocks: the screening an `exact` EVM payment gets
+/// ([`Facilitator::screen_evm_payment_parties`]). Lists that cannot be read
+/// refuse too. Asks nothing of the chain.
+async fn screen_parties<F: Facilitator>(
+    facilitator: &F,
+    request: &UptoRequest,
+    network: Network,
+    amount: U256,
+) -> Result<(), UptoError> {
+    let auth = &request.payment_payload.payload.permit_2_authorization;
+    let payer = parse_address(&auth.from)?;
+    let payee = parse_address(&auth.witness.to)?;
+    let asset: MixedAddress = parse_address(&request.payment_requirements.asset)?.into();
+    // The token's own symbol, never "USDC": upto takes CAUD (8 decimals, AUD).
+    let currency = crate::discovery_price::known_asset(network, &asset)
+        .map_or("unknown", |(symbol, _)| symbol);
+    match facilitator
+        .screen_evm_payment_parties(payer, payee, amount.to_string(), currency, network)
+        .await
+    {
+        Ok(None) => Ok(()),
+        Ok(Some(reason)) => {
+            warn!(%payer, %payee, %network, %reason, "upto payment blocked by compliance screening");
+            Err(UptoError::BlockedAddress(reason))
+        }
+        Err(e) => {
+            warn!(error = %e, %network, "upto payment could not be screened");
+            Err(UptoError::ScreeningUnavailable)
+        }
+    }
 }
 
 // ============================================================================
@@ -661,21 +710,31 @@ mod payee_tests {
         );
     }
 
-    /// A Permit2-only `exact` token (CAUD on Polygon) is not an `upto`
-    /// asset, though it is on Polygon's allow-list.
-    #[test]
-    fn caud_is_not_an_upto_asset() {
-        const CAUD: &str = "0xB1EF313E3119e13f827E14D7c90E03180ac828ed";
+    /// The request of [`request`] moved to `asset` on Polygon.
+    fn on_polygon(asset: &str) -> UptoRequest {
         let mut body = serde_json::to_value(request(SELLER, SELLER, SELLER)).unwrap();
         body["paymentPayload"]["accepted"]["network"] = json!("eip155:137");
-        body["paymentPayload"]["accepted"]["asset"] = json!(CAUD);
+        body["paymentPayload"]["accepted"]["asset"] = json!(asset);
         body["paymentRequirements"]["network"] = json!("eip155:137");
-        body["paymentRequirements"]["asset"] = json!(CAUD);
+        body["paymentRequirements"]["asset"] = json!(asset);
         body["paymentPayload"]["payload"]["permit2Authorization"]["permitted"]["token"] =
-            json!(CAUD);
-        let request: UptoRequest = serde_json::from_value(body).unwrap();
-        let refusal = validate_offchain(&request)
-            .expect_err("CAUD was taken as an upto asset")
+            json!(asset);
+        serde_json::from_value(body).unwrap()
+    }
+
+    /// CAUD, Permit2-only for `exact`, is an `upto` asset on Polygon: `upto`
+    /// moves every token through Permit2.
+    #[test]
+    fn caud_is_an_upto_asset_on_polygon() {
+        validate_offchain(&on_polygon("0xB1EF313E3119e13f827E14D7c90E03180ac828ed"))
+            .expect("CAUD on Polygon was refused by upto");
+    }
+
+    /// Polygon's allow-list still holds: a token it does not list is refused.
+    #[test]
+    fn a_token_off_polygons_list_is_still_refused() {
+        let refusal = validate_offchain(&on_polygon(BUYER))
+            .expect_err("an unlisted token was taken as an upto asset")
             .to_string();
         assert!(refusal.contains("unsupported_asset"), "{refusal}");
     }
@@ -685,5 +744,395 @@ mod payee_tests {
     fn the_seller_payee_in_any_letter_case_passes() {
         let shouted = format!("0x{}", SELLER[2..].to_uppercase());
         validate_offchain(&request(&shouted, SELLER, &shouted)).expect("one payee, two spellings");
+    }
+}
+
+/// CAUD (Cloud AUD, 8 decimals) through `upto` on Polygon, against a node
+/// double: every amount is the token's own atomic units, never a conversion
+/// from the 6 decimals of the dollar tokens.
+#[cfg(test)]
+mod eight_decimal_tests {
+    use super::*;
+    use crate::facilitator_local::FacilitatorLocal;
+    use crate::payment_operator::test_rpc::{self, CallAnswer, MockNode, Providers, ESCROW_FLAGS};
+    use alloy::primitives::address;
+    use serde_json::json;
+    use std::sync::Arc;
+    use x402_compliance::ComplianceChecker;
+
+    const CAUD: Address = address!("0xB1EF313E3119e13f827E14D7c90E03180ac828ed");
+    const PAYER: Address = address!("0x1111111111111111111111111111111111111111");
+    const PAY_TO: Address = address!("0x209693Bc6afc0C5328bA36FaF03C514EF312287C");
+    /// On the blacklist of every test; party to no payment unless a test
+    /// makes it one.
+    const BLOCKED: Address = address!("0x5555555555555555555555555555555555555555");
+    /// 0.05 CAUD: the ceiling the buyer signs.
+    const CEILING: u64 = 5_000_000;
+    /// 0.015 CAUD: what the resource used.
+    const USED: u64 = 1_500_000;
+
+    fn word(value: U256) -> CallAnswer {
+        CallAnswer::Return(value.to_be_bytes::<32>().to_vec())
+    }
+
+    /// A Polygon node where the upto proxy has code, the payer has approved
+    /// Permit2 without limit and holds exactly the ceiling, and the
+    /// settlement simulates.
+    async fn node() -> MockNode {
+        let node = MockNode::start(Network::Polygon).await;
+        node.set_code(UPTO_PERMIT2_PROXY_ADDRESS, vec![0x60, 0x80]);
+        node.on_call(
+            CAUD,
+            crate::permit2::allowanceCall::SELECTOR,
+            word(U256::MAX),
+        );
+        node.on_call(
+            CAUD,
+            crate::permit2::balanceOfCall::SELECTOR,
+            word(U256::from(CEILING)),
+        );
+        node.on_call(
+            UPTO_PERMIT2_PROXY_ADDRESS,
+            abi::settleCall::SELECTOR,
+            CallAnswer::Return(Vec::new()),
+        );
+        node
+    }
+
+    /// The facilitator on Polygon, screening against a blacklist that holds
+    /// only `blocked` (and no sanctions list).
+    async fn screening(node: &MockNode, blocked: Address) -> FacilitatorLocal<Providers> {
+        static FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "x402-upto-screening-{}-{}.json",
+            std::process::id(),
+            FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::write(
+            &path,
+            format!(r#"[{{"account_type": "evm", "wallet": "{blocked:#x}", "reason": "test"}}]"#),
+        )
+        .unwrap();
+        let checker = x402_compliance::ComplianceCheckerBuilder::new()
+            .with_ofac(false)
+            .with_blacklist(&path)
+            .build()
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        with_checker(node, Arc::new(checker)).await
+    }
+
+    async fn with_checker(
+        node: &MockNode,
+        checker: Arc<Box<dyn ComplianceChecker>>,
+    ) -> FacilitatorLocal<Providers> {
+        FacilitatorLocal::new(
+            Providers::one(
+                Network::Polygon,
+                test_rpc::provider(Network::Polygon, node, true).await,
+            ),
+            checker,
+        )
+    }
+
+    /// The facilitator on Polygon, with neither party of the payment blocked.
+    async fn polygon(node: &MockNode) -> FacilitatorLocal<Providers> {
+        screening(node, BLOCKED).await
+    }
+
+    fn settler_of(facilitator: &FacilitatorLocal<Providers>) -> Address {
+        test_rpc::evm(facilitator.provider_map(), Network::Polygon).pinned_signer()
+    }
+
+    /// The spec's upto request for CAUD: the buyer signs `ceiling`, the
+    /// seller's requirements carry `amount` (the ceiling at verify, the
+    /// charge at settle), and the witness names `settler`.
+    fn body(settler: Address, ceiling: u64, amount: u64) -> String {
+        body_between(PAYER, PAY_TO, settler, ceiling, amount)
+    }
+
+    /// [`body`] from `payer` to `pay_to`.
+    fn body_between(
+        payer: Address,
+        pay_to: Address,
+        settler: Address,
+        ceiling: u64,
+        amount: u64,
+    ) -> String {
+        let deadline = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        let caud = format!("{CAUD:#x}");
+        let pay_to = format!("{pay_to:#x}");
+        let terms = |amount: u64| {
+            json!({
+                "scheme": "upto", "network": "eip155:137", "amount": amount.to_string(),
+                "asset": caud, "payTo": pay_to, "maxTimeoutSeconds": 300,
+            })
+        };
+        json!({
+            "x402Version": 2,
+            "paymentPayload": {
+                "x402Version": 2,
+                "accepted": terms(ceiling),
+                "payload": {
+                    "permit2Authorization": {
+                        "from": format!("{payer:#x}"),
+                        "permitted": {"token": caud, "amount": ceiling.to_string()},
+                        "spender": format!("{UPTO_PERMIT2_PROXY_ADDRESS:#x}"),
+                        "nonce": "7",
+                        "deadline": deadline.to_string(),
+                        "witness": {
+                            "to": pay_to,
+                            "facilitator": format!("{settler:#x}"),
+                            "validAfter": "0",
+                        },
+                    },
+                    "signature": format!("0x{}", "11".repeat(65)),
+                },
+            },
+            "paymentRequirements": terms(amount),
+        })
+        .to_string()
+    }
+
+    /// `ENABLE_UPTO` on for the closure's duration, as production sets it.
+    async fn with_upto<T>(run: impl std::future::Future<Output = T>) -> T {
+        let _flags = ESCROW_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var("ENABLE_UPTO").ok();
+        std::env::set_var("ENABLE_UPTO", "true");
+        let out = run.await;
+        match previous {
+            Some(value) => std::env::set_var("ENABLE_UPTO", value),
+            None => std::env::remove_var("ENABLE_UPTO"),
+        }
+        out
+    }
+
+    /// The buyer signs 0.05 CAUD, the resource uses 0.015: the proxy is asked
+    /// to move exactly 1500000 atomic units of CAUD to the seller, under the
+    /// signed ceiling of 5000000, from the signer the witness names.
+    #[tokio::test]
+    async fn an_eight_decimal_upto_settles_exactly_what_was_used() {
+        crate::writer_lease::set_writer_for_test(true);
+        let node = node().await;
+        let providers = polygon(&node).await;
+        let settler = settler_of(&providers);
+        let response = with_upto(settle_upto(&body(settler, CEILING, USED), &providers))
+            .await
+            .expect("settles");
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.amount, USED.to_string());
+        assert_eq!(response.payer, Some(format!("{PAYER:#x}")));
+        let sent = node.sent();
+        assert_eq!(sent.len(), 1, "one transaction");
+        assert_eq!(sent[0].to, Some(UPTO_PERMIT2_PROXY_ADDRESS));
+        assert_eq!(sent[0].from, settler);
+        let call = abi::settleCall::abi_decode(&sent[0].input).unwrap();
+        assert_eq!(call.amount, U256::from(USED), "the charge");
+        assert_eq!(
+            call.permit.permitted.amount,
+            U256::from(CEILING),
+            "the ceiling"
+        );
+        assert_eq!(call.permit.permitted.token, CAUD);
+        assert_eq!(call.owner, PAYER);
+        assert_eq!(call.witness.to, PAY_TO);
+        assert_eq!(call.witness.facilitator, settler);
+    }
+
+    /// A charge one atomic unit above the signed ceiling is refused, and
+    /// nothing is sent.
+    #[tokio::test]
+    async fn an_upto_charge_above_the_signed_ceiling_sends_nothing() {
+        crate::writer_lease::set_writer_for_test(true);
+        let node = node().await;
+        let providers = polygon(&node).await;
+        let settler = settler_of(&providers);
+        let refused = with_upto(settle_upto(
+            &body(settler, CEILING, CEILING + 1),
+            &providers,
+        ))
+        .await
+        .expect_err("a charge above the ceiling settled");
+        assert!(
+            matches!(refused, UptoError::AmountExceedsMax { .. }),
+            "{refused:?}"
+        );
+        assert!(node.sent().is_empty(), "a transaction went out");
+    }
+
+    /// Verify passes when the payer holds exactly the ceiling in CAUD's own
+    /// units, and is asked about this payer and Permit2.
+    #[tokio::test]
+    async fn an_eight_decimal_upto_verify_passes_on_the_ceiling() {
+        let node = node().await;
+        let providers = polygon(&node).await;
+        let settler = settler_of(&providers);
+        let verdict = with_upto(verify_upto(&body(settler, CEILING, CEILING), &providers))
+            .await
+            .expect("valid");
+        assert_eq!(verdict["isValid"], json!(true));
+        assert_eq!(verdict["payer"], json!(format!("{PAYER:#x}")));
+        let allowance = node
+            .call_log()
+            .into_iter()
+            .find(|(to, input, _)| {
+                *to == CAUD && input[..4] == crate::permit2::allowanceCall::SELECTOR
+            })
+            .map(|(_, input, _)| crate::permit2::allowanceCall::abi_decode(&input).unwrap())
+            .expect("the allowance was read");
+        assert_eq!(allowance.owner, PAYER);
+        assert_eq!(allowance.spender, crate::permit2::PERMIT2_ADDRESS);
+    }
+
+    /// The ceiling is read in CAUD's 8 decimals: 50000 atomic units are 0.05
+    /// of a 6-decimal token but 0.0005 CAUD, which does not cover a 0.05 CAUD
+    /// ceiling (5000000).
+    #[tokio::test]
+    async fn the_upto_ceiling_is_read_in_the_tokens_own_units() {
+        let node = node().await;
+        node.on_call(
+            CAUD,
+            crate::permit2::balanceOfCall::SELECTOR,
+            word(U256::from(50_000u64)),
+        );
+        let providers = polygon(&node).await;
+        let settler = settler_of(&providers);
+        let refused = with_upto(verify_upto(&body(settler, CEILING, CEILING), &providers))
+            .await
+            .expect_err("a balance of 0.0005 CAUD covered 0.05");
+        assert!(
+            matches!(refused, UptoError::InsufficientBalance { .. }),
+            "{refused:?}"
+        );
+    }
+
+    /// An allowance to Permit2 one unit short of the ceiling is refused.
+    #[tokio::test]
+    async fn an_upto_allowance_below_the_ceiling_is_refused() {
+        let node = node().await;
+        node.on_call(
+            CAUD,
+            crate::permit2::allowanceCall::SELECTOR,
+            word(U256::from(CEILING - 1)),
+        );
+        let providers = polygon(&node).await;
+        let settler = settler_of(&providers);
+        let refused = with_upto(verify_upto(&body(settler, CEILING, CEILING), &providers))
+            .await
+            .expect_err("an allowance below the ceiling passed");
+        assert!(
+            matches!(refused, UptoError::InsufficientAllowance { .. }),
+            "{refused:?}"
+        );
+    }
+
+    /// The lists cannot be read: every screening errs.
+    struct ListsUnreadable;
+
+    #[async_trait::async_trait]
+    impl ComplianceChecker for ListsUnreadable {
+        async fn screen_payment(
+            &self,
+            _payer: &str,
+            _payee: &str,
+            _context: &x402_compliance::TransactionContext,
+        ) -> x402_compliance::Result<x402_compliance::ScreeningResult> {
+            Err(x402_compliance::ComplianceError::ListLoadError(
+                "unreadable".into(),
+            ))
+        }
+        async fn screen_address(
+            &self,
+            _address: &str,
+        ) -> x402_compliance::Result<x402_compliance::ScreeningDecision> {
+            Err(x402_compliance::ComplianceError::ListLoadError(
+                "unreadable".into(),
+            ))
+        }
+        fn is_list_enabled(&self, _list_name: &str) -> bool {
+            false
+        }
+        fn list_metadata(
+            &self,
+        ) -> std::collections::HashMap<String, x402_compliance::checker::ListMetadata> {
+            std::collections::HashMap::new()
+        }
+        async fn reload_lists(&mut self) -> x402_compliance::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A blocked payer, and a blocked recipient, are refused by verify like
+    /// an `exact` payment is, before anything is asked of the chain.
+    #[tokio::test]
+    async fn an_upto_verify_screens_its_payer_and_its_recipient() {
+        for (payer, pay_to) in [(BLOCKED, PAY_TO), (PAYER, BLOCKED)] {
+            let node = node().await;
+            let facilitator = screening(&node, BLOCKED).await;
+            let settler = settler_of(&facilitator);
+            node.clear_log();
+            let body = body_between(payer, pay_to, settler, CEILING, CEILING);
+            let refused = with_upto(verify_upto(&body, &facilitator))
+                .await
+                .expect_err("a blocked party was verified");
+            assert!(
+                matches!(refused, UptoError::BlockedAddress(_)),
+                "{payer} to {pay_to}: {refused:?}"
+            );
+            assert_eq!(node.requests(), Vec::<String>::new(), "the chain was asked");
+        }
+    }
+
+    /// A blocked payer, and a blocked recipient, are refused by settle and
+    /// nothing is sent; a zero charge is no way around it.
+    #[tokio::test]
+    async fn an_upto_settle_screens_its_payer_and_its_recipient() {
+        crate::writer_lease::set_writer_for_test(true);
+        for (payer, pay_to) in [(BLOCKED, PAY_TO), (PAYER, BLOCKED)] {
+            for charge in [USED, 0] {
+                let node = node().await;
+                let facilitator = screening(&node, BLOCKED).await;
+                let settler = settler_of(&facilitator);
+                let body = body_between(payer, pay_to, settler, CEILING, charge);
+                let refused = with_upto(settle_upto(&body, &facilitator))
+                    .await
+                    .expect_err("a blocked party settled");
+                assert!(
+                    matches!(refused, UptoError::BlockedAddress(_)),
+                    "{payer} to {pay_to}, charge {charge}: {refused:?}"
+                );
+                assert!(node.sent().is_empty(), "a transaction went out");
+            }
+        }
+    }
+
+    /// Lists that cannot be read refuse: nothing is verified or settled
+    /// unscreened.
+    #[tokio::test]
+    async fn an_upto_payment_is_refused_when_the_lists_cannot_be_read() {
+        crate::writer_lease::set_writer_for_test(true);
+        let node = node().await;
+        let facilitator = with_checker(
+            &node,
+            Arc::new(Box::new(ListsUnreadable) as Box<dyn ComplianceChecker>),
+        )
+        .await;
+        let settler = settler_of(&facilitator);
+        let verified = with_upto(verify_upto(&body(settler, CEILING, CEILING), &facilitator)).await;
+        assert!(
+            matches!(verified, Err(UptoError::ScreeningUnavailable)),
+            "{verified:?}"
+        );
+        let settled = with_upto(settle_upto(&body(settler, CEILING, USED), &facilitator)).await;
+        assert!(
+            matches!(settled, Err(UptoError::ScreeningUnavailable)),
+            "{settled:?}"
+        );
+        assert!(node.sent().is_empty(), "a transaction went out");
     }
 }

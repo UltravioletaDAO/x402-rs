@@ -195,7 +195,10 @@ durable-evidence and other unsupported extensions.
 > `x402ExactPermit2Proxy` as spender, and the facilitator calls the proxy's
 > `settle`, which moves exactly the signed amount to the signed recipient.
 > `/supported` lists it with `"assetTransferMethod": "permit2"` on Polygon's
-> CAIP-2 entry (`eip155:137`, x402 v2), not on the v1 `polygon` one.
+> CAIP-2 entry (`eip155:137`, x402 v2), not on the v1 `polygon` one. `upto`
+> takes it on Polygon as well (spender the `x402UptoPermit2Proxy`, the
+> witness naming `/supported`'s `facilitatorAddress`), in its 8-decimal
+> atomic units.
 >
 > **XRPL note**: In addition to USDC (issued token), XRPL also supports **RLUSD** (issued token) and **native XRP**. These are not EIP-3009 tokens, so they are not tracked by `scripts/stablecoin_matrix.py` (which only enumerates EIP-3009 stablecoins). See `docs/plans/xrpl-native-x402-integration-plan.md`.
 

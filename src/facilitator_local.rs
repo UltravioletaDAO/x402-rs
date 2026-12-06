@@ -582,6 +582,31 @@ where
         }
     }
 
+    async fn screen_evm_payment_parties(
+        &self,
+        payer: alloy::primitives::Address,
+        payee: alloy::primitives::Address,
+        amount: String,
+        currency: &str,
+        network: crate::network::Network,
+    ) -> Result<Option<String>, Self::Error> {
+        // `exact`'s own EVM screening, so both schemes consult and log alike.
+        match self
+            .screen_evm_payment(
+                crate::types::EvmAddress(payer),
+                crate::types::EvmAddress(payee),
+                amount,
+                currency,
+                network,
+            )
+            .await
+        {
+            Ok(()) => Ok(None),
+            Err(FacilitatorLocalError::BlockedAddress(_, reason)) => Ok(Some(reason)),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn blacklist_info(&self) -> Result<serde_json::Value, Self::Error> {
         // Get compliance checker metadata
         let metadata = self.compliance_checker.list_metadata();

@@ -54,10 +54,22 @@
   CAIP-2 entry (x402 v2: the v1 `polygon` entry, which no Permit2 payload can
   pay, keeps its other tokens without it); `/networks.json` carries the same
   `assetTransferMethod` on its entry. An EIP-3009 payload naming it is
-  refused before any RPC. `upto` does not take it, and the
-  facilitator receipt rail stays ERC-3009 only.
+  refused before any RPC. The facilitator receipt rail stays ERC-3009 only.
+- `upto` takes CAUD on Polygon, where its proxy is deployed: its allow-list
+  is the network's, and every `upto` amount (the signed ceiling, the charge,
+  the allowance and balance reads, the settle call) is the token's own atomic
+  units, so 8 decimals pass through unconverted. A charge above the signed
+  ceiling is refused before anything is sent. `/supported` is unchanged for
+  `upto` (its kinds list no tokens).
+- `upto` screens its payer (`permit2Authorization.from`) and its recipient
+  (`witness.to`) against the compliance lists, on verify and on settle (a zero
+  charge included) and before anything is asked of the chain, through the
+  screening an `exact` EVM payment gets (`Facilitator::screen_evm_payment_parties`,
+  audit-logged with the token's symbol and atomic amount). A blocked party
+  answers `Address blocked: <reason>` in `upto`'s error shape; lists that
+  cannot be read refuse (`Compliance screening unavailable`).
 - `upto` reads the Permit2 allowance, the payer's balance and the proxy's code
-  through the shared `permit2` module; its answers are unchanged.
+  through the shared `permit2` module; the move changes none of its answers.
 
 ## [2.60.3] - 2026-12-01
 

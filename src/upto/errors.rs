@@ -59,6 +59,17 @@ pub enum UptoError {
     #[error("Authorization not yet valid: validAfter {valid_after} > now {now}")]
     NotYetValid { valid_after: u64, now: u64 },
 
+    /// A compliance list (the sanctions lists or the custom blacklist) blocks
+    /// the payer or the recipient, or holds one for review: the screening an
+    /// `exact` payment gets.
+    #[error("Address blocked: {0}")]
+    BlockedAddress(String),
+
+    /// The compliance lists could not be consulted. Nothing is verified or
+    /// sent without them.
+    #[error("Compliance screening unavailable")]
+    ScreeningUnavailable,
+
     #[error("Deserialization error: {0}")]
     DeserializationError(#[from] serde_json::Error),
 }

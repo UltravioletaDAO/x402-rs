@@ -11,7 +11,7 @@
 //! its decimals). `/verify` answered `400 invalid_request_body: data did not
 //! match any variant of untagged enum VerifyRequestEnvelope`: the `exact` EVM
 //! payload knew EIP-3009's `authorization` only. These tests read that shape,
-//! and this facilitator's own v2 shape of the same payment, with an invented
+//! and the two other v2 envelopes of the same payment, with an invented
 //! signature, so they assert nothing about the chain.
 
 use serde_json::{json, Value};
@@ -60,7 +60,8 @@ fn resource() -> Value {
 }
 
 /// This facilitator's own v2 shape: `resource` and `accepted` at the top
-/// level.
+/// level, once (the lean envelope: `paymentPayload` carries only
+/// `x402Version` and `payload`).
 fn top_level_body() -> Value {
     json!({
         "x402Version": 2,
@@ -82,6 +83,22 @@ fn spec_body() -> Value {
             "payload": permit2_payload()
         },
         "paymentRequirements": accepted()
+    })
+}
+
+/// The spec's `paymentPayload`, with the seller's terms in a top-level
+/// `accepted` (and `resource`) in place of `paymentRequirements`.
+fn spec_payload_with_top_level_terms() -> Value {
+    json!({
+        "x402Version": 2,
+        "paymentPayload": {
+            "x402Version": 2,
+            "resource": resource(),
+            "accepted": accepted(),
+            "payload": permit2_payload()
+        },
+        "resource": resource(),
+        "accepted": accepted()
     })
 }
 
@@ -108,10 +125,47 @@ fn the_top_level_v2_permit2_body_is_a_body_verify_reads() {
     envelope.to_v1().expect("the body converts");
 }
 
-/// `/settle` shares the type, so it reads both spellings too.
+/// Three envelopes carry a Permit2 payload, each read by its own variant:
+/// the spec's request and its `paymentPayload` beside a top-level `accepted`
+/// as the spec's, the lean one as the lean one. The lean envelope names the
+/// resource only at the top level, so it cannot leave it out.
 #[test]
-fn settle_reads_both_permit2_bodies() {
-    for body in [spec_body(), top_level_body()] {
+fn each_permit2_envelope_is_read_by_its_own_variant() {
+    for (name, body) in [
+        ("spec", spec_body()),
+        ("top-level accepted", spec_payload_with_top_level_terms()),
+    ] {
+        let envelope: VerifyRequestEnvelope = serde_json::from_value(body)
+            .unwrap_or_else(|e| panic!("{name}: 400 invalid_request_body: {e}"));
+        assert!(
+            matches!(envelope, VerifyRequestEnvelope::SpecV2(_)),
+            "{name}: {envelope:?}"
+        );
+        assert_eq!(envelope.network_v1().unwrap(), Network::Polygon, "{name}");
+        envelope.to_v1().expect("the body converts");
+    }
+    let lean: VerifyRequestEnvelope = serde_json::from_value(top_level_body())
+        .unwrap_or_else(|e| panic!("lean: 400 invalid_request_body: {e}"));
+    assert!(
+        matches!(lean, VerifyRequestEnvelope::V2Lean(_)),
+        "lean: {lean:?}"
+    );
+    let mut no_resource = top_level_body();
+    no_resource.as_object_mut().unwrap().remove("resource");
+    assert!(
+        serde_json::from_value::<VerifyRequestEnvelope>(no_resource).is_err(),
+        "a lean body without its resource was read"
+    );
+}
+
+/// `/settle` shares the type, so it reads all three envelopes too.
+#[test]
+fn settle_reads_every_permit2_envelope() {
+    for body in [
+        spec_body(),
+        spec_payload_with_top_level_terms(),
+        top_level_body(),
+    ] {
         let parsed: Result<SettleRequestEnvelope, _> = serde_json::from_value(body);
         assert!(parsed.is_ok(), "{}", parsed.unwrap_err());
     }

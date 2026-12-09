@@ -1111,6 +1111,43 @@ mod eight_decimal_tests {
         }
     }
 
+    /// The server's state is an `Arc` of the facilitator, and the screening
+    /// reaches `upto` through it: a blocked payer, and a blocked recipient,
+    /// are refused by verify and by settle, the chain is asked nothing and
+    /// nothing is sent.
+    #[tokio::test]
+    async fn an_upto_payment_through_the_shared_facilitator_is_screened() {
+        crate::writer_lease::set_writer_for_test(true);
+        for (payer, pay_to) in [(BLOCKED, PAY_TO), (PAYER, BLOCKED)] {
+            let node = node().await;
+            let shared: Arc<FacilitatorLocal<Providers>> =
+                Arc::new(screening(&node, BLOCKED).await);
+            let settler = settler_of(&shared);
+            node.clear_log();
+            let verified = with_upto(verify_upto::<Arc<FacilitatorLocal<Providers>>>(
+                &body_between(payer, pay_to, settler, CEILING, CEILING),
+                &shared,
+            ))
+            .await
+            .expect_err("a blocked party was verified");
+            let settled = with_upto(settle_upto::<Arc<FacilitatorLocal<Providers>>>(
+                &body_between(payer, pay_to, settler, CEILING, USED),
+                &shared,
+            ))
+            .await
+            .expect_err("a blocked party settled");
+            for refused in [verified, settled] {
+                assert!(
+                    matches!(refused, UptoError::BlockedAddress(_))
+                        && refused.to_string().starts_with("Address blocked"),
+                    "{payer} to {pay_to}: {refused:?}"
+                );
+            }
+            assert_eq!(node.requests(), Vec::<String>::new(), "the chain was asked");
+            assert!(node.sent().is_empty(), "a transaction went out");
+        }
+    }
+
     /// Lists that cannot be read refuse: nothing is verified or settled
     /// unscreened.
     #[tokio::test]

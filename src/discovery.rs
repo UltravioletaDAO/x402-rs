@@ -5428,13 +5428,13 @@ mod tests {
         let registry = DiscoveryRegistry::new();
         for raw in [
             "http://[::1]/x",
-            "http://[::ffff:a9fe:aa02]/v2/credentials",
-            "http://[::ffff:169.254.169.254]/hetzner/v1/metadata",
-            "http://b-i323.169.254.169.254.nip.io/latest/meta-data/",
-            "http://x-169-254-169-254.nip.io/x",
-            "http://x-a9fea9fe.nip.io/x",
-            "http://08080808.a9fea9fe.rbndr.us/x",
-            "http://172.31.0.1.nip.io:8080/x",
+            "http://[::ffff:a9fe:9]/x",
+            "http://[::ffff:10.11.12.13]/x",
+            "http://app.169.254.0.9.nip.io/x",
+            "http://x-169-254-0-9.nip.io/x",
+            "http://x-0a0b0c0d.nip.io/x",
+            "http://01020304.0a0b0c0d.rbndr.us/x",
+            "http://192.168.40.50.nip.io:8080/x",
         ] {
             let mut resource = create_test_resource("https://placeholder.example/x", None);
             resource.url = Url::parse(raw).unwrap();
@@ -5445,8 +5445,8 @@ mod tests {
             );
         }
         for raw in [
-            "https://151-243-232-183.sslip.io/v1/time",
-            "https://b6cdd3523fb5c6af-83-147-13-48.serveousercontent.com/v1/board",
+            "https://8-8-4-4.sslip.io/v1/time",
+            "https://a1b2c3d4e5f60718-9-9-9-9.tunnel.example.com/v1/board",
         ] {
             let resource = create_test_resource(raw, None);
             assert!(

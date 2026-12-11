@@ -26,13 +26,13 @@
   any DNS lookup, and it is shared by registration, the health prober and
   the aggregator's redirects (`refuse_host`):
   - an IP literal is checked as an address, IPv6 in brackets included
-    (`[::1]`, `[::ffff:169.254.169.254]`);
+    (`[::1]`, `[::ffff:10.11.12.13]`);
   - a name that spells a private, loopback, link-local or metadata address is
-    refused like the address (`169.254.169.254.nip.io`,
-    `x-169-254-169-254.nip.io`; on wildcard-DNS services also the hex and
-    IPv6 spellings, `x-a9fea9fe.nip.io`, `--1.sslip.io`);
+    refused like the address (`10.11.12.13.nip.io`,
+    `x-169-254-0-9.nip.io`; on wildcard-DNS services also the hex and
+    IPv6 spellings, `x-0a0b0c0d.nip.io`, `fe80--9.sslip.io`);
   - every host under a DNS-rebinding service is refused.
-  A name that spells a public address (`151-243-232-183.sslip.io`) registers
+  A name that spells a public address (`8-8-4-4.sslip.io`) registers
   and is probed as before. The import filter, and the retention pass that
   applies it to what is stored, are unchanged: the prober classes a stored
   listing the rule refuses as unprobeable without any lookup, and nothing

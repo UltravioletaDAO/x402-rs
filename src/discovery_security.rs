@@ -197,15 +197,15 @@ impl HostRefusal {
 ///   IPv4 (`0x7f000001`, `2130706433`) in a disallowed range;
 /// - a name with four labels or dash-separated parts in a row that read as
 ///   the octets of a disallowed IPv4, wherever they sit
-///   (`169.254.169.254.nip.io`, `b-i323.169.254.169.254.nip.io`,
-///   `x-169-254-169-254.nip.io`);
+///   (`10.11.12.13.nip.io`, `app.169.254.0.9.nip.io`,
+///   `x-169-254-0-9.nip.io`);
 /// - under a wildcard-DNS service, the other spellings it answers: eight hex
-///   digits (`x-a9fea9fe.nip.io`) and an IPv6 address with `-` for `:`
-///   (`--1.sslip.io`);
+///   digits (`x-0a0b0c0d.nip.io`) and an IPv6 address with `-` for `:`
+///   (`fe80--9.sslip.io`);
 /// - any host under a DNS-rebinding service.
 ///
 /// A name that spells a PUBLIC address is not refused: listings on
-/// `151-243-232-183.sslip.io` exist. Its lookup is still checked like any
+/// `8-8-4-4.sslip.io` exist. Its lookup is still checked like any
 /// other ([`check_url_target`]).
 pub fn refuse_host(host: &url::Host<&str>) -> Option<HostRefusal> {
     let disallowed_v4 = |ip: std::net::Ipv4Addr| is_disallowed_target_ip(&IpAddr::V4(ip));
@@ -871,36 +871,27 @@ mod tests {
     /// service answers with the address they spell.
     const REFUSED_HOSTS: [(&str, HostRefusal); 13] = [
         ("http://[::1]/", HostRefusal::DisallowedAddress),
-        ("http://[::ffff:a9fe:aa02]/", HostRefusal::DisallowedAddress),
+        ("http://[::ffff:a9fe:9]/", HostRefusal::DisallowedAddress),
         (
-            "http://[::ffff:169.254.169.254]/x",
+            "http://[::ffff:169.254.0.9]/x",
             HostRefusal::DisallowedAddress,
         ),
-        ("http://[::a9fe:a9fe]/", HostRefusal::DisallowedAddress),
+        ("http://[::a9fe:9]/", HostRefusal::DisallowedAddress),
+        ("http://[64:ff9b::a9fe:9]/", HostRefusal::DisallowedAddress),
         (
-            "http://[64:ff9b::a9fe:a9fe]/",
-            HostRefusal::DisallowedAddress,
-        ),
-        (
-            "http://b-i323.169.254.169.254.nip.io/latest/",
+            "http://app.169.254.0.9.nip.io/x",
             HostRefusal::SpelledAddress,
         ),
+        ("http://10.11.12.13.nip.io/", HostRefusal::SpelledAddress),
+        ("http://x-169-254-0-9.nip.io/", HostRefusal::SpelledAddress),
         (
-            "http://169.254.169.254.nip.io/",
+            "http://192.168.40.50.nip.io:8080/",
             HostRefusal::SpelledAddress,
         ),
+        ("http://x-0a0b0c0d.nip.io/", HostRefusal::SpelledAddress),
+        ("http://fe80--9.sslip.io/", HostRefusal::SpelledAddress),
         (
-            "http://x-169-254-169-254.nip.io/",
-            HostRefusal::SpelledAddress,
-        ),
-        (
-            "http://172.31.0.1.nip.io:8080/",
-            HostRefusal::SpelledAddress,
-        ),
-        ("http://x-a9fea9fe.nip.io/", HostRefusal::SpelledAddress),
-        ("http://--1.sslip.io/", HostRefusal::SpelledAddress),
-        (
-            "http://08080808.a9fea9fe.rbndr.us/",
+            "http://01020304.0a0b0c0d.rbndr.us/",
             HostRefusal::RebindingService,
         ),
         ("http://a.1u.ms/", HostRefusal::RebindingService),
@@ -908,10 +899,10 @@ mod tests {
 
     /// Names that spell a PUBLIC address stay allowed: real listings use them.
     const ALLOWED_HOSTS: [&str; 7] = [
-        "https://151-243-232-183.sslip.io/v1/time",
-        "https://95.216.126.169.sslip.io/v1/token-check",
-        "https://b6cdd3523fb5c6af-83-147-13-48.serveousercontent.com/v1/board",
-        "http://x-i323.8.8.8.8.nip.io/",
+        "https://8-8-4-4.sslip.io/v1/time",
+        "https://1.0.0.1.sslip.io/v1/token-check",
+        "https://a1b2c3d4e5f60718-9-9-9-9.tunnel.example.com/v1/board",
+        "http://x-app.8.8.8.8.nip.io/",
         "http://x-08080808.nip.io/",
         "https://api.example.com/v1/10-0-0",
         "http://[2606:4700:4700::1111]/",
@@ -950,11 +941,11 @@ mod tests {
     #[tokio::test]
     async fn check_url_target_refuses_a_spelled_target_without_dns() {
         for raw in [
-            "http://169.254.169.254.metadata.invalid/",
-            "http://x-169-254-170-2.ecs.invalid/v2/credentials",
-            "http://[::ffff:a9fe:aa02]/",
+            "http://169.254.0.9.svc.invalid/",
+            "http://x-10-11-12-13.app.invalid/x",
+            "http://[::ffff:a9fe:9]/",
             "http://[::1]/",
-            "http://08080808.a9fea9fe.rbndr.us/",
+            "http://01020304.0a0b0c0d.rbndr.us/",
         ] {
             let url = Url::parse(raw).unwrap();
             let got = check_url_target(&url).await;

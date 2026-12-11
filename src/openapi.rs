@@ -3174,7 +3174,7 @@ than rewritten to `exact`. The listing then reports `settleable: false` with a r
 (a decimal such as `"0.002"`, a negative, a hex literal, or a value beyond 2^256-1); `amount` and
 `maxAmountRequired` both present and disagreeing; an unrecognized `network`; userinfo embedded in
 the URL (`https://user:pass@host`); a host that is, or whose name spells, a private / loopback /
-link-local / cloud metadata address, IPv4 or IPv6 (`[::1]`, `169.254.169.254.nip.io`); a host
+link-local / cloud metadata address, IPv4 or IPv6 (`[::1]`, `10.11.12.13.nip.io`); a host
 under a DNS-rebinding service; or an empty `accepts` array on a non-`facilitator` type.
 
 **Catalog full (507, `catalog_full`):** the catalog holds `GET /discovery/config`

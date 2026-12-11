@@ -1024,6 +1024,16 @@ jobs:
           echo "::error::Facilitator did not return healthy /health after rollout."
           exit 1
 
+      # What production answers, against what no release may drop: every key of
+      # tests/fixtures/supported-baseline.json that tests/fixtures/supported-retired.json
+      # does not retire. The build's own tests hold the code to the same list; this reads
+      # the live answer, which a change outside the build (the image, how the container
+      # starts) could still alter. It warns and never fails: the script exits 0, even when
+      # /supported cannot be read (a warning of its own).
+      - name: Compare the live /supported with the baseline (warns only)
+        if: ${{ !cancelled() && steps.ecs_apply.outcome != 'skipped' }}
+        run: python3 scripts/supported_vs_baseline.py --url https://facilitator.ultravioletadao.xyz/supported
+
       # Deliberately the LAST step in the job.
       #
       # This configures a bucket that has nothing to do with the release: the

@@ -692,9 +692,18 @@ signers in `extra.lifecycleSigners` (operator -> signer, `{}` when none, lowerca
 escrow entry of the network) with `extra.lifecycleSignersVersion: 1`, and both fields are absent from every other
 entry (the NEAR `escrow` one included). Without `lifecycleSignersVersion`, or with a version other than `1`, there
 is no declared signer. Whether the order is required is governed by `ESCROW_LIFECYCLE_AUTH` (`off` | `log` |
-`enforce`); `GET /settle` publishes the effective mode. Under `enforce` a missing or invalid order
-is 403 with a bounded `errorReason` (`missing`, `bad_signature`, `expired`, `deadline_too_far`,
-`replayed`, `unauthorized_role`); `owner_unverifiable` is 502 and retryable.
+`enforce`) and, per operator, by the operator table: an operator the table enforces requires it even under `log`
+(`off` turns every check off). `GET /settle` publishes the global mode as `escrowLifecycleAuth` and the enforced
+operators per network as `escrowLifecycleEnforced`; every x402r `escrow` entry of `/supported` says whether its
+operator requires the order now in `extra.lifecycleEnforced` (boolean) with `extra.lifecycleEnforcedVersion: 1`.
+Under enforcement a missing or invalid order is 403 with a bounded `errorReason` (`missing`, `bad_signature`,
+`expired`, `deadline_too_far`, `replayed`, `unauthorized_role`); `owner_unverifiable` is 502 and retryable,
+and its nonce is not spent. Neither is the nonce of an order whose send never left the facilitator (nothing was
+signed, or the connection was refused): the same request can be retried. Once a request of the send has left, a
+failed `release` or `refundInEscrow` is 502 with `error: broadcast_uncertain` and `retryable: false` whatever the
+answer, a node's refusal included (behind a load balancer another node may hold the transaction), plus
+`transaction` and `paymentId` when one transaction may have left, and its nonce stays spent: check the chain before
+anything else, and sign a new order to try again.
 
 **Escrow release/refund payload**:
 ```json

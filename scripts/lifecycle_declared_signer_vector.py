@@ -44,7 +44,9 @@ FIXTURE = (
     / "lifecycle-declared-signer-vector.json"
 )
 
-VECTOR_VERSION = 1
+VECTOR_VERSION = 2
+# The `lifecycleEnforcedVersion` /supported publishes next to `lifecycleEnforced`.
+ENFORCED_VERSION = 1
 # The `lifecycleSignersVersion` /supported publishes next to `lifecycleSigners`.
 ANNOUNCEMENT_VERSION = 1
 DOMAIN_NAME = "x402 escrow lifecycle"
@@ -355,8 +357,121 @@ def cases():
              note="the payer refunds in the very second authorizationExpiry is reached"),
         case("receiver-release", "declared", BASE, rel, BASE_A, "receiver", UNAUTHORIZED,
              NEEDS_OWNER, None, note="the receiver still may not release"),
+        case("payer-refund-before-expiry", "declared", BASE, ref, BASE_A, "payer", UNAUTHORIZED,
+             NEEDS_OWNER, None,
+             note="the payer refunds before authorizationExpiry, which only the parties' roles"
+             " after it, the declared signer and the owner may"),
         case("owner-release", "declared", BASE, rel, BASE_A, "owner", [ok("operator_owner")],
              NEEDS_OWNER, None, note="the operator owner is still read from the chain"),
+    ]
+
+
+PAYMENT_OPERATORS = {
+    BASE: [BASE_A, BASE_B],
+    ARBITRUM: [ARB_CELO],
+    CELO: [ARB_CELO],
+    ARC: [ARC_OP],
+}
+MODES = ["off", "log", "enforce"]
+
+
+def enforced_tables():
+    return {
+        "none": [],
+        "baseA": [{"network": BASE, "operator": BASE_A}],
+        # Arbitrum and Celo share their operator address: a row for Arbitrum
+        # enforces it on Arbitrum only.
+        "arbitrum": [{"network": ARBITRUM, "operator": ARB_CELO}],
+        # A row for an operator Base does not declare enforces nothing (fail closed).
+        "foreign": [{"network": BASE, "operator": ETHEREUM_OP}],
+    }
+
+
+def enforced_by(rows, network, operator):
+    """Whether `rows` enforce `operator` on `network`: only an operator the network declares."""
+    return operator in PAYMENT_OPERATORS[network] and any(
+        r["network"] == network and r["operator"] == operator for r in rows
+    )
+
+
+def effective(mode, enforced):
+    """The mode an order runs under: log raised to enforce for an enforced operator."""
+    return "enforce" if mode == "log" and enforced else mode
+
+
+def enforce_announcements():
+    """table -> global mode -> network -> operator -> extra.lifecycleEnforced of its escrow kind."""
+    return {
+        name: {
+            mode: {
+                net: {
+                    op: effective(mode, enforced_by(rows, net, op)) == "enforce"
+                    for op in sorted(PAYMENT_OPERATORS[net])
+                }
+                for net in ANNOUNCED_NETWORKS
+            }
+            for mode in MODES
+        }
+        for name, rows in enforced_tables().items()
+    }
+
+
+PROCEED = {"decision": "proceed"}
+
+
+def reject(category):
+    return {"decision": "reject", "category": category}
+
+
+def enforce_case(case_id, order, enforced, outcome, table=None, mode="log", without_order=False,
+                 note=""):
+    by_id = {c["id"]: c for c in cases()}
+    if order not in by_id:
+        raise SystemExit(f"{case_id}: no case {order}")
+    return {
+        "id": case_id,
+        "note": note,
+        "order": order,
+        "withoutOrder": without_order,
+        "table": table or by_id[order]["table"],
+        "enforced": enforced,
+        "mode": mode,
+        **outcome,
+    }
+
+
+def enforce_cases():
+    return [
+        enforce_case("refund-without-order-enforced", "receiver-refund", "baseA",
+                     reject("missing"), without_order=True,
+                     note="no lifecycleAuth, an enforced operator, global log: refused, nothing sent"),
+        enforce_case("release-without-order-enforced", "payer-release", "baseA", reject("missing"),
+                     without_order=True),
+        enforce_case("payer-refund-before-expiry-enforced", "payer-refund-before-expiry", "baseA",
+                     reject("unauthorized_role")),
+        enforce_case("receiver-release-enforced", "receiver-release", "baseA",
+                     reject("unauthorized_role")),
+        enforce_case("declared-release-enforced", "declared-release", "baseA", PROCEED),
+        enforce_case("receiver-refund-enforced", "receiver-refund", "baseA", PROCEED),
+        enforce_case("refund-without-order-not-enforced", "receiver-refund", "none", PROCEED,
+                     without_order=True,
+                     note="the same refund for an operator not enforced: logged as missing, it goes on"),
+        enforce_case("foreign-enforced-row", "receiver-refund", "foreign", PROCEED,
+                     without_order=True,
+                     note="the only enforced row names an operator Base does not declare: none counts"),
+        enforce_case("enforced-without-declared-signer-payer-release", "payer-release", "baseA",
+                     PROCEED, table="empty",
+                     note="an enforced operator with no declared signer takes what its parties sign"),
+        enforce_case("other-operator-not-enforced", "other-operator", "baseA", PROCEED,
+                     note="Base/B, not enforced, under log: its unauthorized order goes on"),
+        enforce_case("other-chain-not-enforced", "other-chain", "arbitrum", PROCEED,
+                     note="the operator address Arbitrum enforces, ordered on Celo, which shares it"
+                          " and enforces nothing: not enforced there"),
+        enforce_case("global-enforce-not-in-column", "receiver-refund", "none", reject("missing"),
+                     mode="enforce", without_order=True, note="global enforce: every operator"),
+        enforce_case("global-off-enforced", "receiver-refund", "baseA", PROCEED, mode="off",
+                     without_order=True,
+                     note="global off is the emergency switch: no operator is checked"),
     ]
 
 
@@ -435,6 +550,37 @@ def build():
             for name, rows in tables().items()
         },
         "cases": cases(),
+        "enforce": {
+            "rule": (
+                "Per-operator enforcement (OperatorAddresses::lifecycle_enforced). An order runs"
+                " under the global ESCROW_LIFECYCLE_AUTH, raised from log to enforce for an operator"
+                " its network enforces; off stays off for every operator. Under enforce a verdict"
+                " other than ok is refused (403, its category) and nothing is sent; under log and"
+                " off the request goes on"
+            ),
+            "caseFields": {
+                "order": "the case of `cases` whose order is submitted (its signature, its owner RPC)",
+                "withoutOrder": "true: submitted with no lifecycleAuth at all",
+                "table": "the declared signers in force, a key of `tables`",
+                "enforced": "the enforced operators in force, a key of `enforcedTables`",
+                "mode": "the global ESCROW_LIFECYCLE_AUTH",
+                "decision": "proceed, or reject with the verdict's category",
+            },
+            "announcement": {
+                "where": (
+                    "GET /supported, every x402r (EVM) kind with scheme \"escrow\":"
+                    " extra.lifecycleEnforced and extra.lifecycleEnforcedVersion"
+                ),
+                "lifecycleEnforced": (
+                    "true when the facilitator, as it runs, refuses this kind's operator a release"
+                    " or refundInEscrow without an accepted order"
+                ),
+                "lifecycleEnforcedVersion": ENFORCED_VERSION,
+            },
+            "enforcedTables": enforced_tables(),
+            "announcements": enforce_announcements(),
+            "cases": enforce_cases(),
+        },
     }
     return json.dumps(doc, indent=2, ensure_ascii=True) + "\n"
 

@@ -1,5 +1,108 @@
 # Changelog
 
+## [2.60.4] - 2026-12-03
+
+### Escrow lifecycle orders
+
+- **Per-operator enforcement.** `OperatorAddresses` gains a
+  `lifecycle_enforced` column. An operator listed there has its `release`
+  and `refundInEscrow` refused without an accepted lifecycle order even while
+  `ESCROW_LIFECYCLE_AUTH` is `log`. Only an operator of the network's
+  `payment_operators` counts, `off` still turns every check off, and
+  `enforce` still covers every operator.
+  - The column is empty in this release, so nothing changes yet.
+  - `/supported` announces the result per `escrow` entry
+    (`extra.lifecycleEnforced`, `extra.lifecycleEnforcedVersion: 1`).
+  - `GET /settle` lists the enforced operators per network next to
+    `escrowLifecycleAuth` (`escrowLifecycleEnforced`).
+- **A lifecycle order goes back only when nothing of its send left the
+  facilitator.** The send records whether any of its attempts may have put the
+  transaction in a node's hands, and only an attempt whose request never left
+  does not: a connection refused, a request that could not be built. When none
+  left (nothing was signed: refused here, or refused by the node at
+  estimation; or every request of the send was refused that way), the order's
+  nonce goes back and the same request can be sent again; so does the nonce of
+  an order refused because the operator owner could not be read. An order hands
+  back only its own entry in the replay guard, never one that a later order
+  with the same nonce took over once the first one's deadline had passed.
+- **A `release` or `refundInEscrow` whose transaction may have left no
+  longer invites a retry.** Once a request of the send has left, every answer
+  counts as a transaction that may have left, a node's refusal included:
+  behind a load balancer the refusal can come from one node while another took
+  the transaction. A refusal (`txpool is full`, a signer short of gas,
+  `transaction underpriced`), a nonce error, or a lost or garbled answer now
+  answers `502` with `error: broadcast_uncertain` and `retryable: false`, and
+  the order's nonce stays spent: to try again, check the chain and sign a new
+  order (an order's deadline is at most 15 minutes away by default). The
+  answer carries `transaction` and `paymentId` when every attempt that may
+  have left was the same transaction, and neither when the attempts signed
+  different ones. The same answers hold without a lifecycle order. Until now
+  `txpool is full` answered `502` with `retryable: true` and
+  `Retry-After: 30`, and so did a lost answer (a JSON-RPC internal error after
+  the node took the transaction), with or without a lifecycle order.
+- `/accepts` never copies `lifecycleEnforced` or `lifecycleEnforcedVersion`
+  into a merchant's requirement: like the declared signers, they are read
+  from `/supported` only.
+- **The shared policy vector is version 2**
+  (`tests/fixtures/escrow/lifecycle-declared-signer-vector.json`). It adds
+  one case and an `enforce` section: the enforced tables, what `/supported`
+  announces under each global mode, and the decision matrix.
+
+### EVM sends
+
+- **A send whose RPC answered `503` or a gateway error is no longer read as
+  refused because a later attempt was.** After an HTTP `503` (whatever its
+  body) or `429`, or a JSON-RPC error the transport reads as passing (a rate
+  limit, `-32055`, `header not found`), the transport sends the same bytes
+  again, up to three more times, and the facilitator read only the last
+  answer. A `503` from a load balancer or an RPC proxy whose node had taken
+  the transaction, with a plain body or with a JSON-RPC error of the proxy's
+  own, followed by a refused connection, `txpool is full` or a nonce error on
+  the next attempt, was answered as nothing sent: the answer invited a retry,
+  `txpool is full` gave the signer's nonce back, and after a nonce error the
+  same call could be signed again under the next nonce. Each attempt is now
+  read on its own: one the transport sent again counts as possibly delivered,
+  unless its answer was a rate limit (HTTP `429`, or a rate-limit JSON-RPC
+  error), which no node sees. When one before the last may have delivered the
+  bytes, the send answers `502 settlement_unconfirmed` with the transaction's
+  hash, keeps the nonce reserved and signs nothing else. The re-sends of the
+  same bytes stay. This holds for every write `send_transaction_from` sends:
+  `exact`, `upto`, `escrow` and the relayed ERC-8004 feedback.
+- **A signer's nonce after a `503` that delivered nothing.** A `503` cannot
+  say whether a node took the bytes, so after one the signer's nonce is never
+  handed back, even when the next attempt is refused (`txpool is full`) and no
+  node took anything. That nonce then stays unused: the signer's next
+  transactions take the nonces after it and wait behind it until the
+  facilitator trusts the chain's count again (120 s without a send from that
+  signer, or 300 s after the two counts drift apart). This holds for every
+  write above, `exact` included.
+
+### Deploy
+
+- After the rollout, the deploy job compares the live `/supported` with
+  `tests/fixtures/supported-baseline.json` minus
+  `tests/fixtures/supported-retired.json`, and warns about every key it no
+  longer announces (`scripts/supported_vs_baseline.py`). It never fails the
+  job: the build's own tests are the gate, and this reads what production
+  answers, which a change outside the build could still alter.
+
+### Tests
+
+- The facilitator container must carry exactly the keys of
+  `tests/fixtures/production-facilitator-container.json`, spelled exactly,
+  in the secrets test (`ssm_reader.tftest.hcl`) and in the task-environment
+  test. The AWS provider matches a container definition's keys by Unicode
+  case folding, so a `secrets` or `environmentFiles` key spelled with a long
+  s (U+017F) was read by the provider and by none of the assertions; with the
+  list, it fails them, and so does any `entryPoint`, `command` or
+  `environmentFiles`.
+- The task-environment test reads the Dockerfile as Docker does, with its
+  continued lines joined: no escape directive, one `ENTRYPOINT` or `CMD` and
+  it is `ENTRYPOINT ["x402-rs"]`, no variable name built from an `ARG`, none
+  of the variables `/supported` reads, no `.env`.
+- `HEDERA_ADMISSIONS_ENABLED_MAINNET` / `_TESTNET` is spelled in one place
+  (`chain::hedera::config::admissions_variable`).
+
 ## [2.60.3] - 2026-12-01
 
 ### /supported

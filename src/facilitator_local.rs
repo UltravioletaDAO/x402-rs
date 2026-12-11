@@ -103,25 +103,37 @@ fn kind_identity(kind: &SupportedPaymentKind) -> String {
 /// declared lifecycle signers, `{}` when none) and `lifecycleSignersVersion`,
 /// from the same `OperatorAddresses::lifecycle_signer_map` the lifecycle gate
 /// admits `declared_signer` from. `commerce` entries carry neither.
+///
+/// Every `escrow` entry also carries `lifecycleEnforced` and
+/// `lifecycleEnforcedVersion`: whether its operator's `release` and
+/// `refundInEscrow` are refused without an accepted lifecycle order under the
+/// mode the facilitator runs (`lifecycle_auth::effective_mode` of
+/// `ESCROW_LIFECYCLE_AUTH` and `OperatorAddresses::lifecycle_enforced_set`,
+/// what the gate applies).
 pub(crate) fn escrow_supported_kinds(
     operator_verified: impl Fn(Network, alloy::primitives::Address) -> bool,
 ) -> Vec<SupportedPaymentKind> {
     escrow_supported_kinds_from(
         crate::payment_operator::addresses::OperatorAddresses::for_network,
+        crate::payment_operator::lifecycle_auth::mode(),
         operator_verified,
     )
 }
 
 /// [`escrow_supported_kinds`] over `table` in place of
-/// `OperatorAddresses::for_network`, so the announcement can be held to a
-/// table that declares lifecycle signers.
+/// `OperatorAddresses::for_network` and `global` in place of
+/// `ESCROW_LIFECYCLE_AUTH`, so the announcement can be held to a table that
+/// declares lifecycle signers and enforced operators.
 pub(crate) fn escrow_supported_kinds_from(
     table: impl Fn(Network) -> Option<crate::payment_operator::addresses::OperatorAddresses>,
+    global: crate::payment_operator::lifecycle_auth::Mode,
     operator_verified: impl Fn(Network, alloy::primitives::Address) -> bool,
 ) -> Vec<SupportedPaymentKind> {
     use crate::payment_operator::addresses::{
-        canonical_v1, create3, is_canonical_v1_network, ESCROW_NETWORKS, LIFECYCLE_SIGNERS_VERSION,
+        canonical_v1, create3, is_canonical_v1_network, ESCROW_NETWORKS,
+        LIFECYCLE_ENFORCED_VERSION, LIFECYCLE_SIGNERS_VERSION,
     };
+    use crate::payment_operator::lifecycle_auth::{effective_mode, Mode};
 
     let entry = |scheme: Scheme,
                  network: Network,
@@ -130,7 +142,8 @@ pub(crate) fn escrow_supported_kinds_from(
                  collector,
                  lifecycle_signers: Option<
         std::collections::BTreeMap<alloy::primitives::Address, alloy::primitives::Address>,
-    >| SupportedPaymentKind {
+    >,
+                 lifecycle_enforced: Option<bool>| SupportedPaymentKind {
         x402_version: X402Version::V2,
         scheme,
         network: network.to_caip2(),
@@ -147,6 +160,8 @@ pub(crate) fn escrow_supported_kinds_from(
                     .as_ref()
                     .map(|_| LIFECYCLE_SIGNERS_VERSION),
                 lifecycle_signers,
+                lifecycle_enforced_version: lifecycle_enforced.map(|_| LIFECYCLE_ENFORCED_VERSION),
+                lifecycle_enforced,
             }),
             facilitator_address: None,
             are_fees_sponsored: None,
@@ -164,6 +179,8 @@ pub(crate) fn escrow_supported_kinds_from(
             if canonical && !operator_verified(network, operator) {
                 continue;
             }
+            let enforced =
+                effective_mode(global, addrs.lifecycle_enforced_for(operator)) == Mode::Enforce;
             kinds.push(entry(
                 Scheme::Escrow,
                 network,
@@ -171,6 +188,7 @@ pub(crate) fn escrow_supported_kinds_from(
                 operator,
                 addrs.token_collector,
                 Some(lifecycle_signers.clone()),
+                Some(enforced),
             ));
         }
         let (escrow, factory, collector) = if canonical {
@@ -192,6 +210,7 @@ pub(crate) fn escrow_supported_kinds_from(
             escrow,
             factory,
             collector,
+            None,
             None,
         ));
     }
@@ -848,6 +867,8 @@ mod supported_advertisement_tests {
                     token_collector: EvmAddress(alloy::primitives::Address::repeat_byte(3)),
                     lifecycle_signers: None,
                     lifecycle_signers_version: None,
+                    lifecycle_enforced: None,
+                    lifecycle_enforced_version: None,
                 }),
                 facilitator_address: None,
                 are_fees_sponsored: None,
@@ -1044,6 +1065,8 @@ mod testnet_chain_id_supported_diff_tests {
                 token_collector: tag,
                 lifecycle_signers: None,
                 lifecycle_signers_version: None,
+                lifecycle_enforced: None,
+                lifecycle_enforced_version: None,
             }),
             facilitator_address: None,
             are_fees_sponsored: None,
@@ -1405,6 +1428,8 @@ mod escrow_supported_tests {
                             token_collector: EvmAddress(addrs.token_collector),
                             lifecycle_signers: None,
                             lifecycle_signers_version: None,
+                            lifecycle_enforced: None,
+                            lifecycle_enforced_version: None,
                         }),
                         facilitator_address: None,
                         are_fees_sponsored: None,
@@ -1430,6 +1455,8 @@ mod escrow_supported_tests {
                         token_collector: EvmAddress(create3::TOKEN_COLLECTOR),
                         lifecycle_signers: None,
                         lifecycle_signers_version: None,
+                        lifecycle_enforced: None,
+                        lifecycle_enforced_version: None,
                     }),
                     facilitator_address: None,
                     are_fees_sponsored: None,
@@ -1455,9 +1482,11 @@ mod escrow_supported_tests {
     }
 
     /// [`json`] without `lifecycleSigners` / `lifecycleSignersVersion`, which
-    /// 2.57.0 added to every `escrow` entry: everything an entry published
-    /// before stays byte for byte (the announcement itself is held by
-    /// `the_lifecycle_signer_announcement_is_the_table`).
+    /// 2.57.0 added to every `escrow` entry, nor `lifecycleEnforced` /
+    /// `lifecycleEnforcedVersion` (2.60.4): everything an entry published
+    /// before stays byte for byte (the announcements themselves are held by
+    /// `the_lifecycle_signer_announcement_is_the_table` and
+    /// `the_lifecycle_enforced_announcement_is_the_table`).
     fn json_without_lifecycle_signers(kinds: &[SupportedPaymentKind]) -> Vec<Value> {
         json(kinds)
             .into_iter()
@@ -1465,6 +1494,8 @@ mod escrow_supported_tests {
                 if let Some(extra) = kind.get_mut("extra").and_then(Value::as_object_mut) {
                     extra.remove("lifecycleSigners");
                     extra.remove("lifecycleSignersVersion");
+                    extra.remove("lifecycleEnforced");
+                    extra.remove("lifecycleEnforcedVersion");
                 }
                 kind
             })
@@ -1755,6 +1786,66 @@ mod escrow_supported_tests {
         )
     }
 
+    /// `extra.lifecycleEnforced` is the enforced column under the global mode,
+    /// as the shared vector states it, on every escrow kind, with its version;
+    /// no other kind carries it. A kind that announced something the gate
+    /// does not apply fails here.
+    #[test]
+    fn the_lifecycle_enforced_announcement_is_the_table() {
+        use crate::payment_operator::addresses::LIFECYCLE_ENFORCED_VERSION;
+        use crate::payment_operator::lifecycle_auth::Mode;
+        let v = crate::payment_operator::lifecycle_vector::vector();
+        assert_eq!(
+            v.enforce.announcement.lifecycle_enforced_version,
+            LIFECYCLE_ENFORCED_VERSION
+        );
+        for (table, by_mode) in &v.enforce.announcements {
+            for (mode_name, by_network) in by_mode {
+                let mode = match mode_name.as_str() {
+                    "off" => Mode::Off,
+                    "log" => Mode::Log,
+                    "enforce" => Mode::Enforce,
+                    other => panic!("mode {other}"),
+                };
+                let kinds =
+                    escrow_supported_kinds_from(v.table_enforcing("empty", table), mode, |_, _| {
+                        true
+                    });
+                for (caip2, operators) in by_network {
+                    for (operator, enforced) in operators {
+                        let escrow = kinds
+                            .iter()
+                            .filter(|k| k.scheme == Scheme::Escrow && k.network == *caip2)
+                            .filter_map(|k| k.extra.as_ref()?.escrow.as_ref())
+                            .find(|e| e.operator_address.0 == *operator)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "{table}/{mode_name}: no escrow kind for {operator} on {caip2}"
+                                )
+                            });
+                        assert_eq!(
+                            escrow.lifecycle_enforced,
+                            Some(*enforced),
+                            "{table}/{mode_name}: {operator} on {caip2}"
+                        );
+                        assert_eq!(
+                            escrow.lifecycle_enforced_version,
+                            Some(LIFECYCLE_ENFORCED_VERSION)
+                        );
+                    }
+                }
+                for kind in kinds.iter().filter(|k| k.scheme != Scheme::Escrow) {
+                    let escrow = kind.extra.as_ref().and_then(|e| e.escrow.as_ref());
+                    assert!(
+                        escrow.is_none_or(|e| e.lifecycle_enforced.is_none()
+                            && e.lifecycle_enforced_version.is_none()),
+                        "{kind:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The contract of the lifecycle signer announcement, held to the shared
     /// policy vector: for each of its tables, every `escrow` kind of a
     /// network, under both of its names, announces exactly that network's
@@ -1770,10 +1861,11 @@ mod escrow_supported_tests {
         assert_eq!(LIFECYCLE_SIGNERS_VERSION, 1);
         for (name, by_network) in &v.announcements {
             let table = v.table(name);
-            let kinds =
-                advertise_under_both_network_forms(escrow_supported_kinds_from(&table, |_, _| {
-                    true
-                }));
+            let kinds = advertise_under_both_network_forms(escrow_supported_kinds_from(
+                &table,
+                crate::payment_operator::lifecycle_auth::Mode::Off,
+                |_, _| true,
+            ));
             let mut networks_seen = std::collections::BTreeSet::new();
             for kind in &kinds {
                 let (signers, version) = lifecycle_announcement(kind);
@@ -1834,7 +1926,11 @@ mod escrow_supported_tests {
         // grants nothing. The other networks announce as before.
         use crate::payment_operator::addresses::is_canonical_v1_network;
         let table = v.table("declared");
-        for kind in escrow_supported_kinds_from(&table, |_, _| false) {
+        for kind in escrow_supported_kinds_from(
+            &table,
+            crate::payment_operator::lifecycle_auth::Mode::Off,
+            |_, _| false,
+        ) {
             let network = resolve_network(&kind.network).unwrap();
             if kind.scheme == Scheme::Escrow {
                 assert!(!is_canonical_v1_network(network), "{}", kind.network);

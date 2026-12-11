@@ -95,6 +95,11 @@ pub enum DiscoveryError {
     /// Storage error
     #[error("Storage error: {0}")]
     StorageError(#[from] StoreError),
+
+    /// The catalog holds as many listings as it takes; a new URL waits until
+    /// it holds fewer ([`crate::discovery_config::max_registered`]).
+    #[error("The catalog is full: it holds {limit} listings and takes no new URL")]
+    CatalogFull { limit: usize },
 }
 
 /// How a bulk import treats incoming resources.
@@ -1287,6 +1292,23 @@ impl WriteQueue {
         batch
     }
 
+    /// The saves queued right behind one just popped, for the same reason as
+    /// [`Self::pop_adoptions`]: a burst of registrations costs one catalog
+    /// read and one write ([`DiscoveryStore::save_many`]), not one of each per
+    /// registration. Stops at the first other write: the order still holds.
+    fn pop_saves(&self) -> Vec<DiscoveryResource> {
+        let Ok(mut queue) = self.pending.lock() else {
+            return Vec::new();
+        };
+        let mut batch = Vec::new();
+        while matches!(queue.front(), Some(StoreOp::Save(_))) {
+            if let Some(StoreOp::Save(resource)) = queue.pop_front() {
+                batch.push(*resource);
+            }
+        }
+        batch
+    }
+
     /// How many writes are still waiting to reach the store.
     ///
     /// A poisoned lock answers "one", not "none": the caller uses this to
@@ -1308,7 +1330,17 @@ impl WriteQueue {
             };
             left -= 1;
             let (what, result) = match op {
-                StoreOp::Save(resource) => (resource.url.to_string(), store.save(&resource).await),
+                StoreOp::Save(first) => {
+                    let mut batch = vec![*first];
+                    batch.extend(self.pop_saves());
+                    left = left.saturating_sub(batch.len() - 1);
+                    let what = if batch.len() == 1 {
+                        batch[0].url.to_string()
+                    } else {
+                        format!("{} (+{} saved)", batch[0].url, batch.len() - 1)
+                    };
+                    (what, store.save_many(&batch).await)
+                }
                 StoreOp::Delete(url) => {
                     let result = store.delete(&url).await;
                     (url, result)
@@ -1944,6 +1976,11 @@ impl DiscoveryRegistry {
             return Ok(None);
         }
 
+        // Held until the catalog it reads has replaced the cache and the old
+        // one is gone: two whole copies is what this read costs at most, never
+        // three with a read-modify-write's
+        // (`discovery_store::whole_catalog_turn`).
+        let _turn = crate::discovery_store::whole_catalog_turn().await;
         let snapshot = self.store.load_snapshot().await?;
         // The overlays that say what the public surface shows, read before the
         // check below so no `.await` sits between that check and the
@@ -2335,6 +2372,22 @@ impl DiscoveryRegistry {
             return Err(DiscoveryError::AlreadyExists(url_key));
         }
 
+        // A new URL only while the catalog has room: a first-hand listing is
+        // never evicted, so this is the bound on what every full catalog read
+        // costs. Checked after the duplicate test, so a held URL is still
+        // re-registered.
+        let limit = crate::discovery_config::max_registered();
+        if limit > 0 && resources.len() >= limit {
+            warn!(
+                url = %url_key,
+                held = resources.len(),
+                limit = limit,
+                "{}: refused a registration, the catalog is full",
+                crate::discovery_config::CATALOG_NEAR_LIMIT
+            );
+            return Err(DiscoveryError::CatalogFull { limit });
+        }
+
         info!(
             url = %url_key,
             resource_type = %resource.resource_type,
@@ -2346,9 +2399,19 @@ impl DiscoveryRegistry {
         // Clone for persistence before moving into cache
         let resource_for_store = resource.clone();
         resources.insert(url_key, resource);
+        let held = resources.len();
 
         // Release lock before async persistence
         drop(resources);
+
+        if crate::discovery_config::near_registration_limit(held, limit) {
+            warn!(
+                held = held,
+                limit = limit,
+                "{}: the catalog holds 80 percent or more of the listings it takes",
+                crate::discovery_config::CATALOG_NEAR_LIMIT
+            );
+        }
 
         // Persist asynchronously
         self.persist_async(resource_for_store);
@@ -3680,17 +3743,23 @@ impl DiscoveryRegistry {
         // A DNS name whose A-record points at a private IP cannot be caught
         // here without resolving; that gate lives in the outbound HTTP
         // connector used by the health prober (see docs/plans/bazaar/08).
-        if let Some(host) = resource.url.host_str() {
-            let literal = host
-                .parse::<std::net::IpAddr>()
-                .ok()
-                .or_else(|| host_as_encoded_ipv4(host).map(std::net::IpAddr::V4));
-            if let Some(ip) = literal {
-                if is_disallowed_target_ip(&ip) {
-                    return Err(DiscoveryError::InvalidUrl(format!(
-                        "URL host {host} resolves to a non-routable, private, or link-local address"
-                    )));
-                }
+        // What the host says without DNS is one rule with that connector
+        // (`refuse_host`): `url.host()`, not `host_str()`, which keeps an IPv6
+        // literal's brackets and so never parsed as an address.
+        if let Some(host) = resource.url.host() {
+            if let Some(refusal) = crate::discovery_security::refuse_host(&host) {
+                info!(
+                    host = %host,
+                    reason = refusal.code(),
+                    "refused a registration whose host names a disallowed target"
+                );
+                let why = match refusal {
+                    crate::discovery_security::HostRefusal::RebindingService => {
+                        "is a DNS rebinding service"
+                    }
+                    _ => "resolves to a non-routable, private, or link-local address",
+                };
+                return Err(DiscoveryError::InvalidUrl(format!("URL host {host} {why}")));
             }
         }
 
@@ -3796,8 +3865,14 @@ pub(crate) fn is_disallowed_target_ip(ip: &std::net::IpAddr) -> bool {
             if (segs[0] & 0xffc0) == 0xfe80 {
                 return true;
             }
-            // IPv4-mapped: extract embedded v4 and re-check
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            // An IPv4 address spelled as IPv6 is checked as the IPv4 it carries:
+            // mapped (`::ffff:a.b.c.d`), compatible (`::a.b.c.d`) and the NAT64
+            // well-known prefix (`64:ff9b::a.b.c.d`).
+            if let Some(v4) = v6.to_ipv4() {
+                return is_disallowed_target_ip(&IpAddr::V4(v4));
+            }
+            if segs[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let v4 = std::net::Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
                 return is_disallowed_target_ip(&IpAddr::V4(v4));
             }
             false
@@ -5321,6 +5396,148 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The registry writes the token the catalog-limit alarm counts once the
+    /// catalog holds 80 percent of its limit, and on a refusal at the limit;
+    /// the alarm counts that token, and the production task sets the code's
+    /// default limit.
+    #[tokio::test]
+    async fn the_catalog_limit_alarm_counts_what_the_registry_writes() {
+        use crate::discovery_config::{CATALOG_NEAR_LIMIT, DEFAULT_MAX_REGISTERED};
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // As in the receipt store's capture: a second dispatcher keeps another
+        // test thread from caching `never` for these callsites.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::callsite::rebuild_interest_cache();
+
+        std::env::set_var("DISCOVERY_MAX_REGISTERED", "5");
+        let registry = DiscoveryRegistry::new();
+        let counted = || {
+            String::from_utf8(captured.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .filter(|l| l.contains(CATALOG_NEAR_LIMIT))
+                .count()
+        };
+        let mut seen = Vec::new();
+        for i in 0..6 {
+            let url = format!("https://limit{i}.example.com/x");
+            let _ = registry.register(create_test_resource(&url, None)).await;
+            seen.push(counted());
+        }
+        std::env::remove_var("DISCOVERY_MAX_REGISTERED");
+        // One to three held: under 80 percent of five. Four and five: at or
+        // past it. The sixth is refused, and says so.
+        assert_eq!(seen, vec![0, 0, 0, 1, 2, 3]);
+
+        let flat = |file: &str| -> String { file.split_whitespace().collect() };
+        let alerts = flat(include_str!(
+            "../terraform/environments/production/alerts-bazaar-catalog.tf"
+        ));
+        assert!(
+            alerts.contains(&format!("pattern=\"{CATALOG_NEAR_LIMIT}\"")),
+            "the catalog-limit alarm must count {CATALOG_NEAR_LIMIT}"
+        );
+        let main = flat(include_str!("../terraform/environments/production/main.tf"));
+        assert!(
+            main.contains(&format!(
+                "name=\"DISCOVERY_MAX_REGISTERED\"value=\"{DEFAULT_MAX_REGISTERED}\""
+            )),
+            "the production task must set DISCOVERY_MAX_REGISTERED to {DEFAULT_MAX_REGISTERED}"
+        );
+    }
+
+    /// At the limit a new URL is refused and nothing held is touched; a URL
+    /// already held still takes the re-registration path (`AlreadyExists`),
+    /// and a catalog below the limit takes new URLs again.
+    #[tokio::test]
+    async fn a_full_catalog_refuses_new_urls_and_keeps_every_held_one() {
+        std::env::set_var("DISCOVERY_MAX_REGISTERED", "2");
+        let registry = DiscoveryRegistry::new();
+        let a = create_test_resource("https://a.example.com/x", None);
+        let b = create_test_resource("https://b.example.com/x", None);
+        let c = create_test_resource("https://c.example.com/x", None);
+        let first = registry.register(a.clone()).await;
+        let second = registry.register(b).await;
+        let full = registry.register(c.clone()).await;
+        let held = registry.register(a).await;
+        registry
+            .unregister("https://b.example.com/x")
+            .await
+            .unwrap();
+        let room = registry.register(c).await;
+        std::env::remove_var("DISCOVERY_MAX_REGISTERED");
+
+        assert!(first.is_ok() && second.is_ok());
+        assert!(
+            matches!(full, Err(DiscoveryError::CatalogFull { limit: 2 })),
+            "{full:?}"
+        );
+        assert!(
+            matches!(held, Err(DiscoveryError::AlreadyExists(_))),
+            "{held:?}"
+        );
+        assert!(room.is_ok(), "{room:?}");
+        assert_eq!(registry.count().await, 2);
+    }
+
+    /// An IPv6 literal is checked as an address (`url.host()`, not
+    /// `host_str()`, whose brackets never parsed), and a name that spells a
+    /// metadata or private address is refused like the address itself. A name
+    /// that spells a public address is a listing like any other.
+    #[tokio::test]
+    async fn register_refuses_ipv6_literals_and_spelled_private_targets() {
+        let registry = DiscoveryRegistry::new();
+        for raw in [
+            "http://[::1]/x",
+            "http://[::ffff:a9fe:9]/x",
+            "http://[::ffff:10.11.12.13]/x",
+            "http://app.169.254.0.9.nip.io/x",
+            "http://x-169-254-0-9.nip.io/x",
+            "http://x-0a0b0c0d.nip.io/x",
+            "http://01020304.0a0b0c0d.rbndr.us/x",
+            "http://192.168.40.50.nip.io:8080/x",
+        ] {
+            let mut resource = create_test_resource("https://placeholder.example/x", None);
+            resource.url = Url::parse(raw).unwrap();
+            let result = registry.register(resource).await;
+            assert!(
+                matches!(result, Err(DiscoveryError::InvalidUrl(_))),
+                "{raw} must be refused, got {result:?}"
+            );
+        }
+        for raw in [
+            "https://8-8-4-4.sslip.io/v1/time",
+            "https://a1b2c3d4e5f60718-9-9-9-9.tunnel.example.com/v1/board",
+        ] {
+            let resource = create_test_resource(raw, None);
+            assert!(
+                registry.register(resource).await.is_ok(),
+                "{raw} must register"
+            );
+        }
+        assert_eq!(registry.count().await, 2);
+    }
+
     #[test]
     fn test_host_as_encoded_ipv4() {
         use std::net::Ipv4Addr;
@@ -6542,6 +6759,51 @@ mod tests {
         }
     }
 
+    /// One whole copy of the catalog in flight per process: while a
+    /// read-modify-write holds the copy it read, a refresh that wants to read
+    /// the catalog waits for it, and reads as soon as it is done.
+    #[tokio::test]
+    async fn a_refresh_waits_for_a_read_modify_write_holding_its_copy() {
+        let writing = Paused::default();
+        let (reached, release) = Paused::arm(&writing.read);
+        let rmw = {
+            let writing = writing.clone();
+            tokio::spawn(async move {
+                crate::discovery_store::read_modify_write(&writing, "save", |catalog| {
+                    catalog.push(create_test_resource("https://held.example.com/x", None));
+                })
+                .await
+            })
+        };
+        within("the read-modify-write reaching its read", reached)
+            .await
+            .unwrap();
+
+        let followed = Arc::new(FollowedStore::default());
+        let follower = DiscoveryRegistry::with_store(Arc::clone(&followed))
+            .await
+            .unwrap();
+        followed.publish(vec![create_test_resource("https://a.example.com/x", None)]);
+        let refresh = {
+            let follower = follower.clone();
+            tokio::spawn(async move { follower.refresh_from_store().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            followed.counts().1,
+            1,
+            "the refresh read the catalog while another copy was in flight"
+        );
+
+        release.send(()).unwrap();
+        within("the read-modify-write", rmw).await.unwrap().unwrap();
+        assert_eq!(
+            within("the refresh", refresh).await.unwrap().unwrap(),
+            Some(1)
+        );
+        assert_eq!(followed.counts().1, 2);
+    }
+
     /// `fut`, for at most 30 s: a pause a broken build never reaches fails the
     /// test instead of hanging it.
     async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
@@ -6812,12 +7074,87 @@ mod tests {
         );
     }
 
+    /// The publish takes no whole-catalog turn, so a refresh can still land
+    /// while the owner's snapshot is in flight: here another replica writes on
+    /// top of that snapshot and a refresh of the owner installs the result. The
+    /// publish must not then mark the cache with the version it wrote -- the
+    /// cache holds a newer catalog, read at the store's current version -- or
+    /// the owner would take that newer catalog for an older one (and, had the
+    /// refresh installed an OLDER catalog, for a newer one: the 2026-10-07 loss).
+    #[tokio::test]
+    async fn a_refresh_landing_while_a_snapshot_is_in_flight_keeps_the_version_it_read() {
+        let feed = "https://feed.example.com/x";
+        let alta = "https://alta.example.com/x";
+        let store = Paused::default();
+        store
+            .inner
+            .save(&create_test_resource("https://seed.example.com/x", None))
+            .await
+            .unwrap();
+        let owner = DiscoveryRegistry::with_store(store.clone()).await.unwrap();
+        let other = DiscoveryRegistry::with_store(store.inner.clone())
+            .await
+            .unwrap();
+
+        // The owner's cycle publishes; its PUT lands and is held there.
+        let (write_reached, write_release) = Paused::arm(&store.write);
+        let cycle = {
+            let owner = owner.clone();
+            tokio::spawn(async move {
+                owner
+                    .bulk_import(
+                        vec![create_test_resource(feed, None)],
+                        ImportPolicy::Filtered,
+                    )
+                    .await
+            })
+        };
+        within("the cycle's PUT landing", write_reached)
+            .await
+            .unwrap();
+
+        // Another replica writes on top of that snapshot, and a refresh of the
+        // owner installs it: the seed, the feed's copy and the alta.
+        other
+            .register(create_test_resource(alta, None))
+            .await
+            .unwrap();
+        other.writes.drain(&other.store).await;
+        assert_eq!(
+            within("the refresh", owner.refresh_from_store())
+                .await
+                .unwrap(),
+            Some(3)
+        );
+
+        // The PUT returns. The cache is still marked with the version the
+        // refresh read, which is the store's current one.
+        write_release.send(()).unwrap();
+        within("the cycle", cycle).await.unwrap().unwrap();
+        assert_eq!(
+            owner.refresh_from_store().await.unwrap(),
+            None,
+            "the publish marked the cache with the version it wrote, under the catalog the \
+             refresh installed"
+        );
+        let held = stored(&store.inner).await;
+        for url in [alta, feed] {
+            assert!(held.contains(&url.to_string()), "{url} missing: {held:?}");
+        }
+    }
+
     /// A refresh whose GET started before an alta and finished after the
     /// owner had already published on top of that alta installs an OLDER
     /// catalog. Marking that catalog with the version just published would let
     /// the owner's next snapshot erase the alta -- the 2026-10-07 loss again,
-    /// inside one process. It happens with the crawler on, or when the lease
-    /// moves mid-cycle and the refresher starts while the cycle finishes.
+    /// inside one process. It happened with the crawler on, or when the lease
+    /// moved mid-cycle and the refresher started while the cycle finished.
+    ///
+    /// Since one whole copy of the catalog is read at a time
+    /// (`discovery_store::whole_catalog_turn`), the cycle's adoption waits for
+    /// the slow refresh: its PUT cannot land while that refresh is in flight,
+    /// and lands, on top of the alta, once it is done. The alta survives
+    /// either way.
     #[tokio::test]
     async fn a_slow_refresh_landing_mid_publish_cannot_mark_an_old_catalog_current() {
         let earlier = "https://earlier.example.com/x";
@@ -6858,7 +7195,7 @@ mod tests {
             .await
             .unwrap();
         other.writes.drain(&other.store).await;
-        let (write_reached, write_release) = Paused::arm(&store.write);
+        let (mut write_reached, write_release) = Paused::arm(&store.write);
         let cycle = {
             let owner = owner.clone();
             tokio::spawn(async move {
@@ -6870,19 +7207,26 @@ mod tests {
                     .await
             })
         };
-        within("the cycle's PUT landing", write_reached)
-            .await
-            .unwrap();
-        assert!(stored(&store.inner).await.contains(&alta.to_string()));
+        // The cycle's adoption waits for the slow refresh's copy.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut write_reached)
+                .await
+                .is_err(),
+            "the cycle published while a refresh held its copy of the catalog"
+        );
 
-        // The slow refresh lands now, with the catalog from before the alta;
-        // then the PUT returns.
+        // The slow refresh lands, with the catalog from before the alta; then
+        // the cycle adopts the published one and its PUT lands on top of it.
         read_release.send(()).unwrap();
         assert!(within("the slow refresh", slow)
             .await
             .unwrap()
             .unwrap()
             .is_some());
+        within("the cycle's PUT landing", write_reached)
+            .await
+            .unwrap();
+        assert!(stored(&store.inner).await.contains(&alta.to_string()));
         write_release.send(()).unwrap();
         within("the cycle", cycle).await.unwrap().unwrap();
 
@@ -7189,6 +7533,43 @@ mod tests {
         for url in [a, b] {
             assert!(stored_record(&store, url).await.unwrap().has_input_schema());
         }
+    }
+
+    /// Registrations queued behind each other cost one read and one write of
+    /// the catalog between them, and a delete between two runs of them keeps
+    /// its place: what the store ends with is what one-by-one would have left.
+    #[tokio::test]
+    async fn a_burst_of_queued_registrations_costs_one_catalog_write() {
+        let (store, owner, _other) = two_replicas(&[]).await;
+        let written = |v: Version| match v {
+            Version::At(n) => n.parse::<u64>().unwrap(),
+            Version::Absent => 0,
+        };
+        let before = written(store.current_version().await.unwrap());
+        let urls: Vec<String> = (0..5)
+            .map(|i| format!("https://burst{i}.example.com/x"))
+            .collect();
+        for url in &urls {
+            owner
+                .writes
+                .push(StoreOp::Save(Box::new(create_test_resource(url, None))));
+        }
+        owner.writes.push(StoreOp::Delete(urls[0].clone()));
+        owner
+            .writes
+            .push(StoreOp::Save(Box::new(create_test_resource(
+                "https://after.example.com/x",
+                None,
+            ))));
+        owner.writes.drain(&owner.store).await;
+
+        // The five saves, the delete, the last save: three writes, not seven.
+        assert_eq!(written(store.current_version().await.unwrap()), before + 3);
+        let mut want: Vec<String> = urls[1..].to_vec();
+        want.push("https://after.example.com/x".to_string());
+        want.sort();
+        assert_eq!(stored(&store).await, want);
+        assert_eq!(owner.writes.pending(), 0);
     }
 
     /// An input adopted from an earlier 402 was never the seller's: a newer 402

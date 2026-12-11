@@ -3357,6 +3357,16 @@ fn discovery_error_response(error: DiscoveryError) -> Response {
             })),
         )
             .into_response(),
+        DiscoveryError::CatalogFull { limit } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "Catalog full",
+                "errorCode": "catalog_full",
+                "limit": limit,
+                "hint": "The catalog takes no new URL until it holds fewer listings (GET /discovery/config, catalog.maxRegistered). A URL already in it can still be re-registered."
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -17392,6 +17402,53 @@ mod discovery_handler_tests {
             .expect("response body");
         let body = serde_json::from_slice(&bytes).expect("json body");
         (status, body)
+    }
+
+    /// A full catalog answers a new URL 409 `catalog_full`, with the limit: a
+    /// 4xx, so a client filling it cannot hold the 5xx alarm in ALARM.
+    #[tokio::test]
+    async fn a_full_catalog_answers_a_new_url_409_catalog_full() {
+        let request = |url: &str| -> RegisterResourceRequest {
+            serde_json::from_value(json!({
+                "url": url,
+                "type": "http",
+                "description": "a listing",
+                "accepts": [{
+                    "scheme": "exact",
+                    "network": "eip155:8453",
+                    "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                    "amount": "1000",
+                    "payTo": "0xe4dc963c56979E0260fc146b87eE24F18220e545",
+                    "maxTimeoutSeconds": 60
+                }]
+            }))
+            .expect("a registration request")
+        };
+        std::env::set_var("DISCOVERY_MAX_REGISTERED", "1");
+        let registry = Arc::new(DiscoveryRegistry::new());
+        let first = post_discovery_register(
+            State(Arc::clone(&registry)),
+            Json(request("https://one.example/r")),
+        )
+        .await
+        .into_response();
+        let second = post_discovery_register(
+            State(Arc::clone(&registry)),
+            Json(request("https://two.example/r")),
+        )
+        .await
+        .into_response();
+        std::env::remove_var("DISCOVERY_MAX_REGISTERED");
+
+        assert_eq!(first.status(), StatusCode::CREATED);
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(second.into_body(), 64 * 1024)
+            .await
+            .expect("response body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(body["errorCode"], "catalog_full");
+        assert_eq!(body["limit"], 1);
+        assert_eq!(registry.count().await, 1);
     }
 
     /// The two re-registration refusals that read nothing, through the route:

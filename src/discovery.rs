@@ -2382,7 +2382,8 @@ impl DiscoveryRegistry {
                 url = %url_key,
                 held = resources.len(),
                 limit = limit,
-                "refused a registration: the catalog is full"
+                "{}: refused a registration, the catalog is full",
+                crate::discovery_config::CATALOG_NEAR_LIMIT
             );
             return Err(DiscoveryError::CatalogFull { limit });
         }
@@ -2398,9 +2399,19 @@ impl DiscoveryRegistry {
         // Clone for persistence before moving into cache
         let resource_for_store = resource.clone();
         resources.insert(url_key, resource);
+        let held = resources.len();
 
         // Release lock before async persistence
         drop(resources);
+
+        if crate::discovery_config::near_registration_limit(held, limit) {
+            warn!(
+                held = held,
+                limit = limit,
+                "{}: the catalog holds 80 percent or more of the listings it takes",
+                crate::discovery_config::CATALOG_NEAR_LIMIT
+            );
+        }
 
         // Persist asynchronously
         self.persist_async(resource_for_store);
@@ -5385,6 +5396,76 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The registry writes the token the catalog-limit alarm counts once the
+    /// catalog holds 80 percent of its limit, and on a refusal at the limit;
+    /// the alarm counts that token, and the production task sets the code's
+    /// default limit.
+    #[tokio::test]
+    async fn the_catalog_limit_alarm_counts_what_the_registry_writes() {
+        use crate::discovery_config::{CATALOG_NEAR_LIMIT, DEFAULT_MAX_REGISTERED};
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // As in the receipt store's capture: a second dispatcher keeps another
+        // test thread from caching `never` for these callsites.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::callsite::rebuild_interest_cache();
+
+        std::env::set_var("DISCOVERY_MAX_REGISTERED", "5");
+        let registry = DiscoveryRegistry::new();
+        let counted = || {
+            String::from_utf8(captured.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .filter(|l| l.contains(CATALOG_NEAR_LIMIT))
+                .count()
+        };
+        let mut seen = Vec::new();
+        for i in 0..6 {
+            let url = format!("https://limit{i}.example.com/x");
+            let _ = registry.register(create_test_resource(&url, None)).await;
+            seen.push(counted());
+        }
+        std::env::remove_var("DISCOVERY_MAX_REGISTERED");
+        // One to three held: under 80 percent of five. Four and five: at or
+        // past it. The sixth is refused, and says so.
+        assert_eq!(seen, vec![0, 0, 0, 1, 2, 3]);
+
+        let flat = |file: &str| -> String { file.split_whitespace().collect() };
+        let alerts = flat(include_str!(
+            "../terraform/environments/production/alerts-bazaar-catalog.tf"
+        ));
+        assert!(
+            alerts.contains(&format!("pattern=\"{CATALOG_NEAR_LIMIT}\"")),
+            "the catalog-limit alarm must count {CATALOG_NEAR_LIMIT}"
+        );
+        let main = flat(include_str!("../terraform/environments/production/main.tf"));
+        assert!(
+            main.contains(&format!(
+                "name=\"DISCOVERY_MAX_REGISTERED\"value=\"{DEFAULT_MAX_REGISTERED}\""
+            )),
+            "the production task must set DISCOVERY_MAX_REGISTERED to {DEFAULT_MAX_REGISTERED}"
+        );
+    }
+
     /// At the limit a new URL is refused and nothing held is touched; a URL
     /// already held still takes the re-registration path (`AlreadyExists`),
     /// and a catalog below the limit takes new URLs again.
@@ -6991,6 +7072,75 @@ mod tests {
                 .contains(&"https://alta.example.com/x".to_string()),
             "nothing was overwritten"
         );
+    }
+
+    /// The publish takes no whole-catalog turn, so a refresh can still land
+    /// while the owner's snapshot is in flight: here another replica writes on
+    /// top of that snapshot and a refresh of the owner installs the result. The
+    /// publish must not then mark the cache with the version it wrote -- the
+    /// cache holds a newer catalog, read at the store's current version -- or
+    /// the owner would take that newer catalog for an older one (and, had the
+    /// refresh installed an OLDER catalog, for a newer one: the 2026-10-07 loss).
+    #[tokio::test]
+    async fn a_refresh_landing_while_a_snapshot_is_in_flight_keeps_the_version_it_read() {
+        let feed = "https://feed.example.com/x";
+        let alta = "https://alta.example.com/x";
+        let store = Paused::default();
+        store
+            .inner
+            .save(&create_test_resource("https://seed.example.com/x", None))
+            .await
+            .unwrap();
+        let owner = DiscoveryRegistry::with_store(store.clone()).await.unwrap();
+        let other = DiscoveryRegistry::with_store(store.inner.clone())
+            .await
+            .unwrap();
+
+        // The owner's cycle publishes; its PUT lands and is held there.
+        let (write_reached, write_release) = Paused::arm(&store.write);
+        let cycle = {
+            let owner = owner.clone();
+            tokio::spawn(async move {
+                owner
+                    .bulk_import(
+                        vec![create_test_resource(feed, None)],
+                        ImportPolicy::Filtered,
+                    )
+                    .await
+            })
+        };
+        within("the cycle's PUT landing", write_reached)
+            .await
+            .unwrap();
+
+        // Another replica writes on top of that snapshot, and a refresh of the
+        // owner installs it: the seed, the feed's copy and the alta.
+        other
+            .register(create_test_resource(alta, None))
+            .await
+            .unwrap();
+        other.writes.drain(&other.store).await;
+        assert_eq!(
+            within("the refresh", owner.refresh_from_store())
+                .await
+                .unwrap(),
+            Some(3)
+        );
+
+        // The PUT returns. The cache is still marked with the version the
+        // refresh read, which is the store's current one.
+        write_release.send(()).unwrap();
+        within("the cycle", cycle).await.unwrap().unwrap();
+        assert_eq!(
+            owner.refresh_from_store().await.unwrap(),
+            None,
+            "the publish marked the cache with the version it wrote, under the catalog the \
+             refresh installed"
+        );
+        let held = stored(&store.inner).await;
+        for url in [alta, feed] {
+            assert!(held.contains(&url.to_string()), "{url} missing: {held:?}");
+        }
     }
 
     /// A refresh whose GET started before an alta and finished after the

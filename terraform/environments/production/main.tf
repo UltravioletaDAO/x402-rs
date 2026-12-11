@@ -1354,6 +1354,13 @@ resource "aws_ecs_task_definition" "facilitator" {
           name  = "DISCOVERY_S3_KEY"
           value = "bazaar/resources.json"
         },
+        # Listings the Bazaar catalog takes before POST /discovery/register answers
+        # 409 catalog_full (src/discovery_config.rs, DEFAULT_MAX_REGISTERED; a test holds
+        # this value to it). alerts-bazaar-catalog.tf alarms at 80 percent of it.
+        {
+          name  = "DISCOVERY_MAX_REGISTERED"
+          value = "10000"
+        },
         {
           name  = "FACILITATOR_URL"
           value = "https://facilitator.ultravioletadao.xyz"

@@ -14,11 +14,15 @@
   memory a task settles at goes from 982 MB to 761 MB with the hourly
   snapshot running alongside every read, and to 600 MB without it.
 - `POST /discovery/register` takes no new URL once the catalog holds
-  `DISCOVERY_MAX_REGISTERED` listings (default 10 000; `GET /discovery/config`
-  `catalog.maxRegistered`): it answers `507` with `errorCode: catalog_full`
-  and the limit. A URL already held is still re-registered, and nothing held
-  is removed. `DISCOVERY_MAX_RESOURCES` bounds aggregated copies only; a
-  registered listing is never evicted, so registrations had no bound.
+  `DISCOVERY_MAX_REGISTERED` listings (10 000, set in the production task
+  and published as `GET /discovery/config` `catalog.maxRegistered`): it
+  answers `409` with `errorCode: catalog_full` and the limit. A URL already
+  held is still re-registered, and nothing held is removed.
+  `DISCOVERY_MAX_RESOURCES` bounds aggregated copies only; a registered
+  listing is never evicted, so registrations had no bound. At the rates
+  since mid-November the limit lasts between about ten days and a month, so
+  a new alarm (`discovery-catalog-near-limit`) fires once the catalog holds
+  80 percent of it, and on every refusal at it.
 
 ### Bazaar outbound guard
 

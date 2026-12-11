@@ -3358,7 +3358,7 @@ fn discovery_error_response(error: DiscoveryError) -> Response {
         )
             .into_response(),
         DiscoveryError::CatalogFull { limit } => (
-            StatusCode::INSUFFICIENT_STORAGE,
+            StatusCode::CONFLICT,
             Json(json!({
                 "error": "Catalog full",
                 "errorCode": "catalog_full",
@@ -17404,9 +17404,10 @@ mod discovery_handler_tests {
         (status, body)
     }
 
-    /// A full catalog answers a new URL 507 `catalog_full`, with the limit.
+    /// A full catalog answers a new URL 409 `catalog_full`, with the limit: a
+    /// 4xx, so a client filling it cannot hold the 5xx alarm in ALARM.
     #[tokio::test]
-    async fn a_full_catalog_answers_a_new_url_507_catalog_full() {
+    async fn a_full_catalog_answers_a_new_url_409_catalog_full() {
         let request = |url: &str| -> RegisterResourceRequest {
             serde_json::from_value(json!({
                 "url": url,
@@ -17440,7 +17441,7 @@ mod discovery_handler_tests {
         std::env::remove_var("DISCOVERY_MAX_REGISTERED");
 
         assert_eq!(first.status(), StatusCode::CREATED);
-        assert_eq!(second.status(), StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(second.status(), StatusCode::CONFLICT);
         let bytes = axum::body::to_bytes(second.into_body(), 64 * 1024)
             .await
             .expect("response body");

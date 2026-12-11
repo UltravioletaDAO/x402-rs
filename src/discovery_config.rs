@@ -104,16 +104,38 @@ pub fn max_resources() -> usize {
 }
 
 /// Listings the catalog may hold before `POST /discovery/register` takes no
-/// NEW URL (`507`, `catalog_full`); a URL already held is still re-registered.
+/// NEW URL (`409`, `catalog_full`); a URL already held is still re-registered.
 /// `0` disables. Nothing held is ever removed for it.
 ///
 /// [`max_resources`] bounds aggregated copies only: a first-hand listing is
 /// never evicted (`discovery::enforce_capacity`), so registrations were the
 /// one way the catalog grew without a bound -- 3 200 listings in mid-November
-/// 2026, 7 800 three weeks later, every one of them read in full on each catalog
-/// write. 10 000 leaves room for about a month of the registrations seen since.
+/// 2026, 7 806 on 2026-12-10, every one of them read in full on each catalog
+/// write. The limit counts everything held, whatever its state.
+///
+/// How long 10 000 lasts depends on the rate: about ten days at the ~210 new
+/// listings a day from mid-November to 2026-12-10, a burst included; about a
+/// month at the ~75 a day of the two weeks before 2026-12-10. So it is watched
+/// before it is reached: [`near_registration_limit`], and the alarm that
+/// counts [`CATALOG_NEAR_LIMIT`]. The production task sets the same value
+/// (`DISCOVERY_MAX_REGISTERED` in terraform/environments/production/main.tf).
 pub fn max_registered() -> usize {
-    num("DISCOVERY_MAX_REGISTERED", 10_000) as usize
+    num("DISCOVERY_MAX_REGISTERED", DEFAULT_MAX_REGISTERED) as usize
+}
+
+/// [`max_registered`] when nothing sets it.
+pub const DEFAULT_MAX_REGISTERED: u64 = 10_000;
+
+/// The message the catalog-limit alarm counts
+/// (`terraform/environments/production/alerts-bazaar-catalog.tf`): a bare
+/// token, as `receipts::store::STORE_FAILURE`. Written by every registration
+/// that leaves the catalog at or past 80 percent of [`max_registered`], and by
+/// every one refused because it is full.
+pub const CATALOG_NEAR_LIMIT: &str = "discovery_catalog_near_limit";
+
+/// Whether `held` listings are at or past 80 percent of `limit` (`0`: no limit).
+pub fn near_registration_limit(held: usize, limit: usize) -> bool {
+    limit > 0 && held.saturating_mul(10) >= limit.saturating_mul(8)
 }
 
 /// Items pulled from ONE source in one aggregation cycle.

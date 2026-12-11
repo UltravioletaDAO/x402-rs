@@ -677,6 +677,7 @@ pub(crate) fn advertised_tokens(
             },
             address: MixedAddress::Hedera(id.clone()),
             decimals: *decimals,
+            asset_transfer_method: None,
         })
         .collect()
 }

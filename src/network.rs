@@ -2493,6 +2493,62 @@ impl USDGDeployment {
 }
 
 // ============================================================================
+// CAUD (Cloud AUD) Deployments
+// ============================================================================
+
+/// CAUD on Polygon mainnet: 0xB1EF313E3119e13f827E14D7c90E03180ac828ed,
+/// `decimals()` 8, `symbol()` "CAUD", `name()` "Cloud AUD"; 1 CAUD is one
+/// Australian dollar.
+///
+/// The token implements neither EIP-3009 (`transferWithAuthorization`,
+/// `receiveWithAuthorization`) nor EIP-2612 (`permit`), so `exact` moves it
+/// through Permit2 only (`crate::permit2::exact`): `eip712` is `None`, and
+/// no EIP-3009 call is ever built for it.
+static CAUD_POLYGON: Lazy<CAUDDeployment> = Lazy::new(|| {
+    CAUDDeployment(TokenDeployment {
+        asset: TokenAsset {
+            address: address!("0xB1EF313E3119e13f827E14D7c90E03180ac828ed").into(),
+            network: Network::Polygon,
+        },
+        decimals: 8,
+        eip712: None,
+    })
+});
+
+/// A known CAUD deployment as a wrapper around [`TokenDeployment`].
+#[derive(Clone, Debug)]
+pub struct CAUDDeployment(pub TokenDeployment);
+
+impl Deref for CAUDDeployment {
+    type Target = TokenDeployment;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<&CAUDDeployment> for TokenDeployment {
+    fn from(deployment: &CAUDDeployment) -> Self {
+        deployment.0.clone()
+    }
+}
+
+impl CAUDDeployment {
+    /// Return the known CAUD deployment for the given network.
+    pub fn by_network<N: Borrow<Network>>(network: N) -> Option<&'static CAUDDeployment> {
+        match network.borrow() {
+            Network::Polygon => Some(&CAUD_POLYGON),
+            _ => None,
+        }
+    }
+
+    /// Return all networks where CAUD is deployed.
+    pub fn supported_networks() -> &'static [Network] {
+        &[Network::Polygon]
+    }
+}
+
+// ============================================================================
 // Generic Token Deployment Lookup
 // ============================================================================
 
@@ -2518,6 +2574,7 @@ pub fn get_token_deployment(network: Network, token_type: TokenType) -> Option<T
         TokenType::Pyusd => PYUSDDeployment::by_network(network).map(|d| d.0.clone()),
         TokenType::Usdt => USDTDeployment::by_network(network).map(|d| d.0.clone()),
         TokenType::Usdg => USDGDeployment::by_network(network).map(|d| d.0.clone()),
+        TokenType::Caud => CAUDDeployment::by_network(network).map(|d| d.0.clone()),
         // XRPL-only tokens: no EVM deployment registry.
         TokenType::Rlusd | TokenType::Xrp | TokenType::Hbar | TokenType::Hts => None,
     }
@@ -2582,8 +2639,27 @@ pub fn supported_tokens_for_network(network: Network) -> Vec<TokenType> {
         .collect()
 }
 
+/// The tokens `exact` moves through Permit2 and through nothing else
+/// (`assetTransferMethod: "permit2"`, [`crate::permit2::exact`]): their
+/// contracts have neither EIP-3009 nor EIP-2612. An EIP-3009 payload naming
+/// one is refused before anything is asked of the chain. `upto`, which moves
+/// every token through Permit2, takes them like any other allow-listed token.
+pub const PERMIT2_ONLY_TOKENS: &[TokenType] = &[TokenType::Caud];
+
+/// The Permit2-only token deployed at `asset` on `network`, if it is one.
+///
+/// EVM addresses compare as 20 bytes, so the letter case of `asset` does not
+/// matter.
+pub fn permit2_only_token(network: Network, asset: &MixedAddress) -> Option<TokenType> {
+    PERMIT2_ONLY_TOKENS.iter().copied().find(|token| {
+        get_token_deployment(network, *token).is_some_and(|d| &d.asset.address == asset)
+    })
+}
+
 /// Discovery for the exact-payment providers backed by this registry.
-/// A deployment alone is insufficient: EVM requires ERC-3009, and the native
+/// A deployment alone is insufficient: EVM requires ERC-3009, or for a
+/// Permit2-only token ([`PERMIT2_ONLY_TOKENS`]) the `exact` Permit2 proxy on
+/// that network ([`crate::permit2::exact::is_proxy_deployed_on`]); the native
 /// NEAR/Stellar/Algorand/Sui implementations currently accept USDC only.
 /// XRPL and Hedera publish their own provider-specific metadata.
 pub fn exact_payment_tokens(network: Network) -> Vec<crate::types::SupportedTokenInfo> {
@@ -2591,15 +2667,21 @@ pub fn exact_payment_tokens(network: Network) -> Vec<crate::types::SupportedToke
         .into_iter()
         .filter_map(|token| {
             let deployment = get_token_deployment(network, token)?;
+            let permit2_only = PERMIT2_ONLY_TOKENS.contains(&token);
             let supported = match NetworkFamily::from(network) {
+                NetworkFamily::Evm if permit2_only => {
+                    crate::permit2::exact::is_proxy_deployed_on(network)
+                }
                 NetworkFamily::Evm => deployment.eip712.is_some(),
-                NetworkFamily::Solana => true,
+                NetworkFamily::Solana => !permit2_only,
                 _ => token == TokenType::Usdc,
             };
             supported.then(|| crate::types::SupportedTokenInfo {
                 token,
                 address: deployment.address(),
                 decimals: deployment.decimals,
+                asset_transfer_method: permit2_only
+                    .then_some(crate::types::AssetTransferMethod::Permit2),
             })
         })
         .collect()
@@ -2629,6 +2711,7 @@ pub fn supported_networks_for_token(token_type: TokenType) -> Vec<Network> {
         TokenType::Pyusd => PYUSDDeployment::supported_networks().to_vec(),
         TokenType::Usdt => USDTDeployment::supported_networks().to_vec(),
         TokenType::Usdg => USDGDeployment::supported_networks().to_vec(),
+        TokenType::Caud => CAUDDeployment::supported_networks().to_vec(),
         // XRPL-only tokens: surfaced by the XrplProvider::supported() method.
         TokenType::Rlusd | TokenType::Xrp | TokenType::Hbar | TokenType::Hts => vec![],
     }
@@ -2636,7 +2719,7 @@ pub fn supported_networks_for_token(token_type: TokenType) -> Vec<Network> {
 
 /// Return the canonical asset addresses (MixedAddress) that the facilitator
 /// accepts on this network, aggregating all known stablecoin deployments
-/// (USDC, EURC, AUSD, PYUSD, USDT, USDG) from this module.
+/// (USDC, EURC, AUSD, PYUSD, USDT, USDG, CAUD) from this module.
 ///
 /// Used as the **strict allow-list** for asset validation in verify/settle:
 /// any `PaymentRequirements.asset` that is not in this list is rejected
@@ -2647,7 +2730,7 @@ pub fn supported_networks_for_token(token_type: TokenType) -> Vec<Network> {
 ///
 /// Returns an empty `Vec` if no stablecoin is deployed on the given network.
 pub fn supported_asset_addresses(network: Network) -> Vec<MixedAddress> {
-    let mut addrs: Vec<MixedAddress> = Vec::with_capacity(6);
+    let mut addrs: Vec<MixedAddress> = Vec::with_capacity(7);
     if let Some(d) = USDCDeployment::by_network(network) {
         addrs.push(d.0.asset.address.clone());
     }
@@ -2664,6 +2747,11 @@ pub fn supported_asset_addresses(network: Network) -> Vec<MixedAddress> {
         addrs.push(d.0.asset.address.clone());
     }
     if let Some(d) = USDGDeployment::by_network(network) {
+        addrs.push(d.0.asset.address.clone());
+    }
+    // Permit2-only: `exact` refuses an EIP-3009 payload for it
+    // (`permit2_only_token`); `upto` takes it like any Permit2 token.
+    if let Some(d) = CAUDDeployment::by_network(network) {
         addrs.push(d.0.asset.address.clone());
     }
     addrs
@@ -2702,6 +2790,31 @@ mod tests {
             assert_eq!(t.address, get_token_deployment(network, TokenType::Usdc).unwrap().address());
         }
         assert_eq!(exact_payment_tokens(Network::Stellar)[0].decimals, 7);
+        // CAUD has no ERC-3009: it is announced only through Permit2, with its
+        // own 8 decimals, and only where the `exact` Permit2 proxy is.
+        let polygon = exact_payment_tokens(Network::Polygon);
+        let caud = polygon
+            .iter()
+            .find(|t| t.token == TokenType::Caud)
+            .expect("CAUD on Polygon");
+        assert_eq!(caud.decimals, 8);
+        assert_eq!(
+            caud.asset_transfer_method,
+            Some(crate::types::AssetTransferMethod::Permit2)
+        );
+        assert!(polygon
+            .iter()
+            .filter(|t| t.token != TokenType::Caud)
+            .all(|t| t.asset_transfer_method.is_none()));
+        assert!(
+            Network::variants()
+                .iter()
+                .filter(|n| !crate::permit2::exact::is_proxy_deployed_on(**n))
+                .all(|n| exact_payment_tokens(*n)
+                    .iter()
+                    .all(|t| t.token != TokenType::Caud)),
+            "CAUD announced where no exact Permit2 proxy is"
+        );
         #[cfg(feature = "sui")]
         for network in [Network::Sui, Network::SuiTestnet] {
             assert_eq!(names(network), vec![TokenType::Usdc]);
@@ -2713,6 +2826,34 @@ mod tests {
     }
     use crate::types::EvmAddress;
     use alloy::primitives::address;
+
+    /// CAUD is Permit2-only on Polygon, in any letter case; the EIP-3009
+    /// tokens beside it are not, nor is CAUD's address on another network.
+    #[test]
+    fn caud_is_the_permit2_only_token_on_polygon() {
+        let caud = |hex: &str| MixedAddress::Evm(EvmAddress(hex.parse().unwrap()));
+        let checksummed = "0xB1EF313E3119e13f827E14D7c90E03180ac828ed";
+        assert_eq!(
+            permit2_only_token(Network::Polygon, &caud(checksummed)),
+            Some(TokenType::Caud)
+        );
+        assert_eq!(
+            permit2_only_token(Network::Polygon, &caud(&checksummed.to_lowercase())),
+            Some(TokenType::Caud)
+        );
+        assert_eq!(permit2_only_token(Network::Base, &caud(checksummed)), None);
+        let usdc = USDCDeployment::by_network(Network::Polygon)
+            .unwrap()
+            .asset
+            .address
+            .clone();
+        assert_eq!(permit2_only_token(Network::Polygon, &usdc), None);
+        let deployment = get_token_deployment(Network::Polygon, TokenType::Caud).unwrap();
+        assert_eq!(deployment.decimals, 8);
+        assert!(deployment.eip712.is_none(), "CAUD has no EIP-3009 domain");
+        assert!(is_supported_asset(Network::Polygon, &caud(checksummed)));
+        assert_eq!(decimals_for_asset(Network::Polygon, checksummed), Some(8));
+    }
 
     /// `base-mainnet` names Base, the way `xrpl-mainnet`, `sui-mainnet` and
     /// `scroll-mainnet` already name theirs. Base was the one mainnet without
@@ -3044,10 +3185,11 @@ mod tests {
 
     #[test]
     fn test_supported_tokens_for_polygon() {
-        // Polygon supports USDC, AUSD
+        // Polygon supports USDC, AUSD and CAUD
         let tokens = supported_tokens_for_network(Network::Polygon);
         assert!(tokens.contains(&TokenType::Usdc));
         assert!(tokens.contains(&TokenType::Ausd));
+        assert!(tokens.contains(&TokenType::Caud));
         assert!(!tokens.contains(&TokenType::Eurc));
         assert!(!tokens.contains(&TokenType::Usdt));
     }

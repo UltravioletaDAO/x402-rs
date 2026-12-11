@@ -241,6 +241,34 @@ pub(crate) fn advertise_under_both_network_forms(
     kinds
 }
 
+/// x402 v1 defines no Permit2 payload, so a v1 entry lists only the tokens a
+/// v1 payload can pay: a Permit2-only token (CAUD) is announced under its
+/// network's CAIP-2 id, as x402 v2, alone. A v1 entry left with no token at
+/// all is not announced.
+fn v1_kinds_without_permit2_only_tokens(
+    kinds: Vec<SupportedPaymentKind>,
+) -> Vec<SupportedPaymentKind> {
+    kinds
+        .into_iter()
+        .filter_map(|mut kind| {
+            if kind.x402_version != X402Version::V1 {
+                return Some(kind);
+            }
+            let Some(tokens) = kind.extra.as_mut().and_then(|extra| extra.tokens.as_mut()) else {
+                return Some(kind);
+            };
+            if tokens
+                .iter()
+                .all(|token| token.asset_transfer_method.is_none())
+            {
+                return Some(kind);
+            }
+            tokens.retain(|token| token.asset_transfer_method.is_none());
+            (!tokens.is_empty()).then_some(kind)
+        })
+        .collect()
+}
+
 /// A concrete [`Facilitator`] implementation that verifies and settles x402 payments
 /// using a network-aware provider cache.
 ///
@@ -522,6 +550,7 @@ where
         // the finished list -- see the function's own doc comment for what
         // made that placement load-bearing.
         let kinds = advertise_under_both_network_forms(kinds);
+        let kinds = v1_kinds_without_permit2_only_tokens(kinds);
 
         Ok(SupportedPaymentKindsResponse { kinds })
     }
@@ -553,6 +582,31 @@ where
         }
     }
 
+    async fn screen_evm_payment_parties(
+        &self,
+        payer: alloy::primitives::Address,
+        payee: alloy::primitives::Address,
+        amount: String,
+        currency: &str,
+        network: crate::network::Network,
+    ) -> Result<Option<String>, Self::Error> {
+        // `exact`'s own EVM screening, so both schemes consult and log alike.
+        match self
+            .screen_evm_payment(
+                crate::types::EvmAddress(payer),
+                crate::types::EvmAddress(payee),
+                amount,
+                currency,
+                network,
+            )
+            .await
+        {
+            Ok(()) => Ok(None),
+            Err(FacilitatorLocalError::BlockedAddress(_, reason)) => Ok(Some(reason)),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn blacklist_info(&self) -> Result<serde_json::Value, Self::Error> {
         // Get compliance checker metadata
         let metadata = self.compliance_checker.list_metadata();
@@ -578,6 +632,64 @@ impl<A> FacilitatorLocal<A>
 where
     A: ProviderMap + Sync,
 {
+    /// Screen an EVM payment's payer and payee: the one EVM screening, for
+    /// both `exact` transfer methods.
+    async fn screen_evm_payment(
+        &self,
+        from: crate::types::EvmAddress,
+        to: crate::types::EvmAddress,
+        amount: String,
+        currency: &str,
+        network: crate::network::Network,
+    ) -> Result<(), FacilitatorLocalError> {
+        use crate::types::MixedAddress;
+
+        // Extract payer and payee addresses
+        let (payer, payee) = EvmExtractor::extract_addresses(&from, &to).map_err(|e| {
+            FacilitatorLocalError::Other(format!("Address extraction failed: {}", e))
+        })?;
+
+        // Create transaction context for audit logging
+        let context = TransactionContext {
+            amount,
+            currency: currency.to_string(),
+            network: format!("{:?}", network),
+            transaction_id: None,
+        };
+
+        // Screen both payer and payee
+        tracing::debug!("Screening EVM payment: payer={}, payee={}", payer, payee);
+        let screening_result = self
+            .compliance_checker
+            .screen_payment(&payer, &payee, &context)
+            .await
+            .map_err(|e| {
+                FacilitatorLocalError::Other(format!("Compliance screening failed: {}", e))
+            })?;
+
+        match screening_result.decision {
+            ScreeningDecision::Block { reason } => {
+                tracing::warn!("Payment blocked by compliance: {}", reason);
+                return Err(FacilitatorLocalError::BlockedAddress(
+                    MixedAddress::Evm(from),
+                    reason,
+                ));
+            }
+            ScreeningDecision::Review { reason } => {
+                tracing::warn!("Payment requires manual review: {}", reason);
+                return Err(FacilitatorLocalError::BlockedAddress(
+                    MixedAddress::Evm(from),
+                    format!("Manual review required: {}", reason),
+                ));
+            }
+            ScreeningDecision::Clear => {
+                tracing::debug!("Payment cleared compliance screening");
+            }
+        }
+
+        Ok(())
+    }
+
     /// Private helper: Perform compliance screening for payment payload
     ///
     /// This method screens both payer and payee addresses against OFAC, UN, UK, EU sanctions lists
@@ -587,7 +699,7 @@ where
         payload: &crate::types::ExactPaymentPayload,
         network: crate::network::Network,
     ) -> Result<(), FacilitatorLocalError> {
-        use crate::types::{ExactPaymentPayload, MixedAddress};
+        use crate::types::ExactPaymentPayload;
 
         match payload {
             #[cfg(feature = "hedera")]
@@ -604,54 +716,31 @@ where
                 }
             }
             ExactPaymentPayload::Evm(evm_payload) => {
-                // Extract payer and payee addresses
-                let (payer, payee) = EvmExtractor::extract_addresses(
-                    &evm_payload.authorization.from,
-                    &evm_payload.authorization.to,
+                self.screen_evm_payment(
+                    evm_payload.authorization.from,
+                    evm_payload.authorization.to,
+                    evm_payload.authorization.value.to_string(),
+                    "USDC",
+                    network,
                 )
-                .map_err(|e| {
-                    FacilitatorLocalError::Other(format!("Address extraction failed: {}", e))
-                })?;
-
-                // Create transaction context for audit logging
-                let context = TransactionContext {
-                    amount: evm_payload.authorization.value.to_string(),
-                    currency: "USDC".to_string(),
-                    network: format!("{:?}", network),
-                    transaction_id: None,
-                };
-
-                // Screen both payer and payee
-                tracing::debug!("Screening EVM payment: payer={}, payee={}", payer, payee);
-                let screening_result = self
-                    .compliance_checker
-                    .screen_payment(&payer, &payee, &context)
-                    .await
-                    .map_err(|e| {
-                        FacilitatorLocalError::Other(format!("Compliance screening failed: {}", e))
-                    })?;
-
-                match screening_result.decision {
-                    ScreeningDecision::Block { reason } => {
-                        tracing::warn!("Payment blocked by compliance: {}", reason);
-                        return Err(FacilitatorLocalError::BlockedAddress(
-                            MixedAddress::Evm(evm_payload.authorization.from),
-                            reason,
-                        ));
-                    }
-                    ScreeningDecision::Review { reason } => {
-                        tracing::warn!("Payment requires manual review: {}", reason);
-                        return Err(FacilitatorLocalError::BlockedAddress(
-                            MixedAddress::Evm(evm_payload.authorization.from),
-                            format!("Manual review required: {}", reason),
-                        ));
-                    }
-                    ScreeningDecision::Clear => {
-                        tracing::debug!("Payment cleared compliance screening");
-                    }
-                }
-
-                Ok(())
+                .await
+            }
+            // The payer who signed, and the witness recipient the proxy pays.
+            ExactPaymentPayload::EvmPermit2(permit2) => {
+                let auth = &permit2.permit2_authorization;
+                self.screen_evm_payment(
+                    auth.from,
+                    auth.witness.to,
+                    auth.permitted.amount.to_string(),
+                    // The token's own symbol: CAUD is neither USDC nor 6 decimals.
+                    crate::network::permit2_only_token(
+                        network,
+                        &crate::types::MixedAddress::Evm(auth.permitted.token),
+                    )
+                    .map_or("unknown", |token| token.symbol()),
+                    network,
+                )
+                .await
             }
             ExactPaymentPayload::Solana(solana_payload) => {
                 #[cfg(feature = "solana")]
@@ -1189,7 +1278,9 @@ mod testnet_chain_id_supported_diff_tests {
     /// against the table that builds them: every EVM `exact` entry production
     /// published lists exactly the tokens `exact_payment_tokens` gives today.
     /// The two testnets' USDC keep their address and decimals; only their
-    /// EIP-712 name changed, and `/supported` does not publish that.
+    /// EIP-712 name changed, and `/supported` does not publish that. The
+    /// Permit2-only tokens (CAUD on Polygon, 2.61.0) postdate the capture and
+    /// are left out of the comparison; every other token is held to it.
     #[test]
     fn no_network_publishes_a_different_token() {
         let mut checked = 0;
@@ -1202,9 +1293,13 @@ mod testnet_chain_id_supported_diff_tests {
             {
                 continue;
             }
+            let published_then: Vec<_> = exact_payment_tokens(network)
+                .into_iter()
+                .filter(|token| token.asset_transfer_method.is_none())
+                .collect();
             assert_eq!(
                 kind["extra"]["tokens"],
-                serde_json::to_value(exact_payment_tokens(network)).unwrap(),
+                serde_json::to_value(published_then).unwrap(),
                 "{network}: the token list changed"
             );
             checked += 1;
@@ -2020,6 +2115,46 @@ mod screen_recipient_tests {
         );
     }
 
+    /// A Permit2 payment is screened like an EIP-3009 one: its signer and the
+    /// witness recipient the proxy pays.
+    #[tokio::test]
+    async fn a_permit2_payment_screens_its_payer_and_its_recipient() {
+        let facilitator = with_blacklist(&format!(
+            r#"[{{"account_type": "evm", "wallet": "{BLOCKED}", "reason": "test"}}]"#
+        ))
+        .await;
+        let caud = "0xB1EF313E3119e13f827E14D7c90E03180ac828ed";
+        let permit2 = |from: &str, to: &str| -> crate::types::ExactPaymentPayload {
+            serde_json::from_value(serde_json::json!({
+                "signature": format!("0x{}", "11".repeat(65)),
+                "permit2Authorization": {
+                    "from": from,
+                    "permitted": {"token": caud, "amount": "1500000"},
+                    "spender": "0x402085c248EeA27D92E8b30b2C58ed07f9E20001",
+                    "nonce": "7", "deadline": "1900000000",
+                    "witness": {"to": to, "validAfter": "0"}
+                }
+            }))
+            .unwrap()
+        };
+        let screen = |payload| {
+            let facilitator = &facilitator;
+            async move {
+                facilitator
+                    .perform_compliance_screening(&payload, crate::network::Network::Polygon)
+                    .await
+            }
+        };
+        assert!(screen(permit2(CLEAN, CLEAN)).await.is_ok());
+        for (from, to) in [(BLOCKED, CLEAN), (CLEAN, BLOCKED)] {
+            let verdict = screen(permit2(from, to)).await;
+            assert!(
+                matches!(verdict, Err(FacilitatorLocalError::BlockedAddress(..))),
+                "from {from} to {to}: {verdict:?}"
+            );
+        }
+    }
+
     /// A list that answers "needs review" for every address.
     struct ReviewEverything;
 
@@ -2208,6 +2343,40 @@ mod spec_announcement_tests {
         );
         // Per network, never a pattern: the two keys cannot share one.
         assert!(!signers.contains_key("eip155:*"));
+    }
+
+    /// x402 v1 defines no Permit2 payload: CAUD is announced on Polygon's
+    /// CAIP-2 entry (x402 v2) with `assetTransferMethod: "permit2"`, and the
+    /// v1 `polygon` entry lists every other token but not CAUD.
+    #[tokio::test]
+    async fn a_permit2_only_token_is_announced_to_x402_v2_alone() {
+        let key = PrivateKeySigner::random();
+        let facilitator = facilitator(every_evm_network(&key, &key).await);
+        let supported = facilitator.supported().await.unwrap();
+        let tokens = |version: X402Version, network: &str| -> Vec<Value> {
+            let kind = supported
+                .kinds
+                .iter()
+                .find(|k| {
+                    k.x402_version == version && k.scheme == Scheme::Exact && k.network == network
+                })
+                .unwrap_or_else(|| panic!("no exact kind on {network}"));
+            let extra = kind.extra.as_ref().expect("tokens");
+            serde_json::to_value(&extra.tokens)
+                .unwrap()
+                .as_array()
+                .expect("a token list")
+                .clone()
+        };
+        let is_caud = |token: &&Value| token["token"] == "caud";
+        let v2 = tokens(X402Version::V2, "eip155:137");
+        let v1 = tokens(X402Version::V1, "polygon");
+        let announced: Vec<&Value> = v2.iter().filter(is_caud).collect();
+        assert_eq!(announced.len(), 1, "{v2:?}");
+        assert_eq!(announced[0]["assetTransferMethod"], "permit2");
+        assert_eq!(announced[0]["decimals"], 8);
+        assert!(!v1.iter().any(|token| is_caud(&token)), "{v1:?}");
+        assert_eq!(v1.len() + 1, v2.len(), "v1 keeps every other token");
     }
 
     /// A provider that rotates through two keys publishes both, in its order;

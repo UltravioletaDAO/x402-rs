@@ -3137,7 +3137,9 @@ pub async fn post_discovery_register(
     Json(request): Json<RegisterResourceRequest>,
 ) -> impl IntoResponse {
     let url = request.url.to_string();
-    info!(url = %url, resource_type = %request.resource_type, "Registering new resource");
+    // `?`, not `%`: the type is still the caller's text here, and Debug
+    // escapes what Display would write raw (discovery_config::CATALOG_NEAR_LIMIT).
+    info!(url = %url, resource_type = ?request.resource_type, "Registering new resource");
 
     let resource = request.into_resource();
     let submitted = resource.clone();
@@ -17402,6 +17404,61 @@ mod discovery_handler_tests {
             .expect("response body");
         let body = serde_json::from_slice(&bytes).expect("json body");
         (status, body)
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A caller cannot write the line the catalog-limit alarm counts: the
+    /// token's tab reaches the log escaped from a submitted type and encoded
+    /// from a submitted URL.
+    #[tokio::test]
+    async fn a_registration_cannot_write_the_catalog_limit_token() {
+        use crate::discovery_config::CATALOG_NEAR_LIMIT;
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::callsite::rebuild_interest_cache();
+
+        let request: RegisterResourceRequest = serde_json::from_value(json!({
+            "url": format!("https://forge.example/{CATALOG_NEAR_LIMIT}"),
+            "type": CATALOG_NEAR_LIMIT,
+            "description": CATALOG_NEAR_LIMIT,
+            "accepts": [{
+                "scheme": "exact",
+                "network": "eip155:8453",
+                "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "amount": "1000",
+                "payTo": "0xe4dc963c56979E0260fc146b87eE24F18220e545",
+                "maxTimeoutSeconds": 60
+            }]
+        }))
+        .expect("a registration request");
+        let registry = Arc::new(DiscoveryRegistry::new());
+        let response = post_discovery_register(State(registry), Json(request))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("Registering new resource"), "{log}");
+        assert!(!log.contains(CATALOG_NEAR_LIMIT), "{log}");
     }
 
     /// A full catalog answers a new URL 409 `catalog_full`, with the limit: a

@@ -127,11 +127,16 @@ pub fn max_registered() -> usize {
 pub const DEFAULT_MAX_REGISTERED: u64 = 10_000;
 
 /// The message the catalog-limit alarm counts
-/// (`terraform/environments/production/alerts-bazaar-catalog.tf`): a bare
-/// token, as `receipts::store::STORE_FAILURE`. Written by every registration
-/// that leaves the catalog at or past 80 percent of [`max_registered`], and by
-/// every one refused because it is full.
-pub const CATALOG_NEAR_LIMIT: &str = "discovery_catalog_near_limit";
+/// (`terraform/environments/production/alerts-bazaar-catalog.tf`). Written by
+/// every registration that leaves the catalog at or past 80 percent of
+/// [`max_registered`], and by every new URL refused because it is full.
+///
+/// It carries a TAB, so nobody else can write it into the log. Request bodies
+/// are logged as JSON, which escapes a tab as `\t`, and URLs as serialized,
+/// which never hold a raw tab; CloudWatch matches only the raw character
+/// (checked with `aws logs test-metric-filter` against all three). A bare
+/// word was one `POST /verify` body away from setting the alarm off.
+pub const CATALOG_NEAR_LIMIT: &str = "discovery_catalog_near_limit\tcatalog";
 
 /// Whether `held` listings are at or past 80 percent of `limit` (`0`: no limit).
 pub fn near_registration_limit(held: usize, limit: usize) -> bool {

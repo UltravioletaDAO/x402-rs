@@ -5,15 +5,21 @@
 # Created by the pipeline: both addresses below are in the `-target` list of the
 # "Deploy observability" step in .github/workflows/ci.yaml.
 #
-# Filter-pattern note: a bare token (discovery_config::CATALOG_NEAR_LIMIT), as
-# alerts-receipts-store.tf. The registry writes it on every registration that leaves the
-# catalog at or past 80 percent of the limit, and on every one refused because it is full;
-# src/discovery.rs tests hold the token, this pattern and the limit in main.tf together.
+# Filter-pattern note: the token (discovery_config::CATALOG_NEAR_LIMIT) carries a TAB,
+# written here as \t inside the quoted phrase. Nobody else can put that in the log:
+# request bodies are logged as JSON, which escapes a tab, and URLs as serialized, which
+# never hold one; `aws logs test-metric-filter` matches this pattern on the real line only.
+# A bare word was one POST /verify body away from setting the alarm off. src/discovery.rs
+# tests hold the token, this pattern and the limit in main.tf together.
+#
+# One hour of breaching keeps the alarm in ALARM for a day (24 periods, any one of them):
+# while the catalog sits past 80 percent it does not flip to OK and back with every quiet
+# hour, and OK says a whole day passed with no registration at or past 80 percent.
 
 resource "aws_cloudwatch_log_metric_filter" "discovery_catalog_near_limit" {
   name           = "facilitator-discovery-catalog-near-limit"
   log_group_name = aws_cloudwatch_log_group.facilitator.name
-  pattern        = "discovery_catalog_near_limit"
+  pattern        = "\"discovery_catalog_near_limit\tcatalog\""
 
   metric_transformation {
     name          = "DiscoveryCatalogNearLimit"
@@ -30,7 +36,7 @@ resource "aws_cloudwatch_metric_alarm" "discovery_catalog_near_limit" {
   metric_name         = aws_cloudwatch_log_metric_filter.discovery_catalog_near_limit.metric_transformation[0].name
   statistic           = "Sum"
   period              = 3600
-  evaluation_periods  = 1
+  evaluation_periods  = 24
   datapoints_to_alarm = 1
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"

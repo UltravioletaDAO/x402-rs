@@ -1,5 +1,34 @@
 # Changelog
 
+## [2.60.5] - 2026-12-11
+
+### Memory
+
+- Freed heap goes back to the system: a background task calls glibc's
+  `malloc_trim(0)` on a blocking thread every `MALLOC_TRIM_SECS` (30 by
+  default; `0` turns it off) and logs at info when a trim returns 64 MB or
+  more, with the resident memory before and after. A full read of the Bazaar
+  catalog peaks near 600 MB and glibc kept what it freed, so each task's
+  memory climbed in steps after every reload and never came down, at 1024 MB
+  and again at 2048 MB. Replayed on a copy of the production catalog, a round
+  of full reads leaves the process at 204 MB with a trim after it instead of
+  982 MB; a trim takes about 21 ms. Only on Linux with glibc, which the image
+  runs; elsewhere it does nothing.
+
+### Bazaar catalog limit
+
+- A settlement no longer brings a new listing into a full catalog: the
+  `DISCOVERY_MAX_REGISTERED` limit now holds for listings registered from a
+  discoverable settlement too, as for `POST /discovery/register`.
+- The line the `discovery-catalog-near-limit` alarm counts carries a tab, so
+  a request cannot write it into the log: request bodies are logged as JSON
+  and URLs as serialized, and neither holds a raw tab. The type a
+  registration submits is logged escaped before it is validated. The alarm
+  stays in ALARM for a day after the last hour that breached, instead of
+  alternating with OK every quiet hour.
+- `/skill.md` and `/llms-full.txt` list `409 catalog_full`, and say which
+  hosts registration refuses.
+
 ## [2.60.4] - 2026-12-11
 
 ### Bazaar catalog memory

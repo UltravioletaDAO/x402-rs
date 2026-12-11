@@ -44,6 +44,7 @@ pub mod facilitator_local;
 pub mod fhe_proxy;
 pub mod from_env;
 pub mod handlers;
+pub mod heap_trim;
 pub mod idempotency_store;
 pub mod interop;
 pub mod ip_allowlist;

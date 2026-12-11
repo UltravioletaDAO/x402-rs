@@ -103,6 +103,19 @@ pub fn max_resources() -> usize {
     num("DISCOVERY_MAX_RESOURCES", 2_000) as usize
 }
 
+/// Listings the catalog may hold before `POST /discovery/register` takes no
+/// NEW URL (`507`, `catalog_full`); a URL already held is still re-registered.
+/// `0` disables. Nothing held is ever removed for it.
+///
+/// [`max_resources`] bounds aggregated copies only: a first-hand listing is
+/// never evicted (`discovery::enforce_capacity`), so registrations were the
+/// one way the catalog grew without a bound -- 3 200 listings in mid-November
+/// 2026, 7 800 three weeks later, every one of them read in full on each catalog
+/// write. 10 000 leaves room for about a month of the registrations seen since.
+pub fn max_registered() -> usize {
+    num("DISCOVERY_MAX_REGISTERED", 10_000) as usize
+}
+
 /// Items pulled from ONE source in one aggregation cycle.
 pub fn max_items_per_source() -> usize {
     positive("DISCOVERY_MAX_ITEMS_PER_SOURCE", 1_000) as usize
@@ -374,6 +387,7 @@ pub fn effective() -> serde_json::Value {
     json!({
         "catalog": {
             "maxResources": max_resources(),
+            "maxRegistered": max_registered(),
             "maxItemsPerSource": max_items_per_source(),
             "maxHostSharePercent": max_host_share_percent(),
             "maxPerHost": max_per_host(max_resources()),
@@ -497,6 +511,7 @@ mod tests {
         // 57 % memory and 5 s reads back to 18 % and 0,03 s. A change here is a
         // change to the thing that ended the incident.
         assert_eq!(max_resources(), 2_000);
+        assert_eq!(max_registered(), 10_000);
         assert_eq!(max_items_per_source(), 1_000);
         assert_eq!(health_max_rps(), 2);
         assert_eq!(health_concurrency(), 8);

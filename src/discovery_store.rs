@@ -185,6 +185,30 @@ pub trait DiscoveryStore: Send + Sync + std::fmt::Debug {
     /// This should be idempotent - saving the same resource twice should not fail.
     async fn save(&self, resource: &DiscoveryResource) -> Result<(), StoreError>;
 
+    /// Save several resources, in order, as ONE read-modify-write of the
+    /// catalog: the registrations queued behind each other cost one full read
+    /// and one full write between them, not one each. On the S3 catalog every
+    /// read is the whole object, parsed; a burst of registrations used to read
+    /// it once per registration.
+    ///
+    /// Each one is folded the way [`DiscoveryStore::save`] folds it
+    /// ([`merge_resource`]), so a batch lands exactly what saving them one by
+    /// one would have.
+    async fn save_many(&self, resources: &[DiscoveryResource]) -> Result<(), StoreError> {
+        match resources {
+            [] => Ok(()),
+            [one] => self.save(one).await,
+            many => {
+                read_modify_write(self, "save", |catalog| {
+                    for resource in many {
+                        merge_resource(catalog, resource);
+                    }
+                })
+                .await
+            }
+        }
+    }
+
     /// Delete a resource from storage.
     ///
     /// Should not fail if the resource doesn't exist.
@@ -215,6 +239,28 @@ pub trait DiscoveryStore: Send + Sync + std::fmt::Debug {
 
     /// Get the store type name for logging.
     fn store_type(&self) -> &'static str;
+}
+
+/// One whole copy of the catalog read in flight per process.
+///
+/// A full read parses the whole object -- about 22 KB of memory per listing
+/// (`discovery_config::max_resources`) -- and the allocator keeps whatever
+/// peak a task reaches (`discovery::DEFAULT_MAX_RESOURCES`). Measured on a copy
+/// of the production catalog (7 769 listings, 18 MB) with the allocator the
+/// image runs: registrations, a follower's refresh and a snapshot read side by
+/// side settled at 982 MB of a 1024 MB task; with the read-modify-writes and
+/// the refresh one at a time, 761 MB, and 600 MB with no snapshot alongside.
+/// So [`read_modify_write_if`] and `DiscoveryRegistry::refresh_from_store` take
+/// this before they read, and hold it until their copy is gone.
+static WHOLE_CATALOG: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// The turn to hold a whole copy of the catalog ([`WHOLE_CATALOG`]). Never
+/// take it while holding it: a read inside a read waits forever.
+pub(crate) async fn whole_catalog_turn() -> tokio::sync::SemaphorePermit<'static> {
+    WHOLE_CATALOG
+        .acquire()
+        .await
+        .expect("the whole-catalog semaphore is never closed")
 }
 
 /// Read the catalog, apply `change`, write it back conditionally, and redo the
@@ -255,6 +301,9 @@ where
 {
     let mut last_conflict = String::new();
     for attempt in 0..MAX_RMW_ATTEMPTS {
+        // One copy of the catalog at a time in this process, released before
+        // the backoff below so a refresh is not kept waiting through it.
+        let turn = whole_catalog_turn().await;
         // `?`, not `unwrap_or_default()`. A read we could not complete tells us
         // nothing about the catalog, and a write built on nothing erases it.
         let base = store.load_snapshot().await?;
@@ -263,7 +312,10 @@ where
             return Ok(false);
         }
 
-        match store.save_snapshot(&catalog, &base.version).await {
+        let saved = store.save_snapshot(&catalog, &base.version).await;
+        drop(catalog);
+        drop(turn);
+        match saved {
             Ok(_) => return Ok(true),
             Err(StoreError::VersionConflict(code)) => {
                 last_conflict = code;
@@ -663,6 +715,20 @@ impl DiscoveryStore for S3Store {
         let _serialized = self.writes.lock().await;
         read_modify_write(self, "save", |catalog| {
             merge_resource(catalog, resource);
+        })
+        .await
+    }
+
+    /// [`DiscoveryStore::save_many`] under the same mutex as [`Self::save`].
+    async fn save_many(&self, resources: &[DiscoveryResource]) -> Result<(), StoreError> {
+        if resources.is_empty() {
+            return Ok(());
+        }
+        let _serialized = self.writes.lock().await;
+        read_modify_write(self, "save", |catalog| {
+            for resource in resources {
+                merge_resource(catalog, resource);
+            }
         })
         .await
     }

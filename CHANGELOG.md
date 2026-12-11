@@ -1,5 +1,45 @@
 # Changelog
 
+## [2.60.4] - 2026-12-11
+
+### Bazaar catalog memory
+
+- Registrations queued behind each other are saved to the catalog together:
+  one read and one write of the stored catalog for the lot, where each
+  registration used to read and rewrite all of it.
+- A task holds one whole copy of the catalog in flight at a time. A
+  registration's read-modify-write and the refresh that follows another
+  task's write wait for each other instead of each parsing its own copy side
+  by side. Replayed on a copy of the production catalog (7 769 listings), the
+  memory a task settles at goes from 982 MB to 761 MB with the hourly
+  snapshot running alongside every read, and to 600 MB without it.
+- `POST /discovery/register` takes no new URL once the catalog holds
+  `DISCOVERY_MAX_REGISTERED` listings (default 10 000; `GET /discovery/config`
+  `catalog.maxRegistered`): it answers `507` with `errorCode: catalog_full`
+  and the limit. A URL already held is still re-registered, and nothing held
+  is removed. `DISCOVERY_MAX_RESOURCES` bounds aggregated copies only; a
+  registered listing is never evicted, so registrations had no bound.
+
+### Bazaar outbound guard
+
+- One rule says which hosts no outbound request may target, checked before
+  any DNS lookup, and it is shared by registration, the health prober and
+  the aggregator's redirects (`refuse_host`):
+  - an IP literal is checked as an address, IPv6 in brackets included
+    (`[::1]`, `[::ffff:169.254.169.254]`);
+  - a name that spells a private, loopback, link-local or metadata address is
+    refused like the address (`169.254.169.254.nip.io`,
+    `x-169-254-169-254.nip.io`; on wildcard-DNS services also the hex and
+    IPv6 spellings, `x-a9fea9fe.nip.io`, `--1.sslip.io`);
+  - every host under a DNS-rebinding service is refused.
+  A name that spells a public address (`151-243-232-183.sslip.io`) registers
+  and is probed as before. The import filter, and the retention pass that
+  applies it to what is stored, are unchanged: the prober classes a stored
+  listing the rule refuses as unprobeable without any lookup, and nothing
+  stored is removed for it.
+- An IPv6 address that carries an IPv4 one (IPv4-compatible, NAT64
+  `64:ff9b::/96`) is checked as that IPv4, like an IPv4-mapped one already was.
+
 ## [2.60.3] - 2026-12-01
 
 ### /supported

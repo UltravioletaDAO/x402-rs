@@ -2877,8 +2877,10 @@ could not be read from the source, and the whole point is that it can be read du
 incident. **No credential, endpoint or key is defined in this registry**, so none can appear
 here.
 
-Groups follow what each one costs: `catalog` (how many records are held, how many are taken
-from one source per cycle, and `maxPerHost` -- `maxHostSharePercent` of `maxResources`, never
+Groups follow what each one costs: `catalog` (how many aggregated records are held,
+`maxRegistered` -- how many listings in all before `POST /discovery/register` takes no new URL
+(`507`, `catalog_full`; `0` is no limit) --, how many are taken from one source per cycle, and
+`maxPerHost` -- `maxHostSharePercent` of `maxResources`, never
 fewer than 50, null when the share is off: when a full catalog has to make room, copies that are
 not verified alive go before any that are, and within each a host's aggregated copies beyond that
 number go right after the duplicates of a templated family; a catalog with room is never trimmed
@@ -2901,7 +2903,7 @@ A diagnostic, not a contract: names and groups follow the code.
     responses(
         (status = 200, description = "Resolved configuration", body = Object,
             example = json!({
-                "catalog": {"maxResources": 2000, "maxItemsPerSource": 1000, "maxHostSharePercent": 5, "maxPerHost": 100},
+                "catalog": {"maxResources": 2000, "maxRegistered": 10000, "maxItemsPerSource": 1000, "maxHostSharePercent": 5, "maxPerHost": 100},
                 "healthProber": {
                     "tickSeconds": 60, "maxRps": 2, "concurrency": 8,
                     "budgetPerTick": 120, "overlayPersistSeconds": 300
@@ -3171,8 +3173,13 @@ than rewritten to `exact`. The listing then reports `settleable: false` with a r
 **Validation (400):** an `amount` that is not a non-negative integer in the asset's atomic units
 (a decimal such as `"0.002"`, a negative, a hex literal, or a value beyond 2^256-1); `amount` and
 `maxAmountRequired` both present and disagreeing; an unrecognized `network`; userinfo embedded in
-the URL (`https://user:pass@host`); a host resolving to a private / loopback / link-local / cloud
-metadata IP; or an empty `accepts` array on a non-`facilitator` type.
+the URL (`https://user:pass@host`); a host that is, or whose name spells, a private / loopback /
+link-local / cloud metadata address, IPv4 or IPv6 (`[::1]`, `169.254.169.254.nip.io`); a host
+under a DNS-rebinding service; or an empty `accepts` array on a non-`facilitator` type.
+
+**Catalog full (507, `catalog_full`):** the catalog holds `GET /discovery/config`
+`catalog.maxRegistered` listings and takes no new URL until it holds fewer. A URL already in it is
+still re-registered as below.
 
 An unreadable amount is a `400`. It is never accepted and stored as zero, which would publish
 your endpoint as free.
@@ -3266,10 +3273,11 @@ does that.
                 "url": "https://api.example.com/paid"
             })
         ),
-        (status = 400, description = "Validation failure (bad scheme, URL userinfo, private/metadata IP host, empty accepts)", body = Object),
+        (status = 400, description = "Validation failure (bad scheme, URL userinfo, a host that is or spells a private/metadata address, a DNS-rebinding host, empty accepts)", body = Object),
         (status = 409, description = "Already registered, and this re-registration does not match the URL's live 402, leaves out an offer it still makes, would change who is paid, or is of a listing the prober holds or copied from a feed (errorCode)", body = Object),
         (status = 422, description = "Already registered, and the URL did not answer with a readable 402 (reregistration_no_live_402), or its header and body quote the same offer at different amounts (reregistration_live_402_conflict)", body = Object),
-        (status = 429, description = "Rate limited (roughly 5 requests per minute per IP), or the URL was re-registered inside its cooldown (reregistration_too_soon)", body = Object)
+        (status = 429, description = "Rate limited (roughly 5 requests per minute per IP), or the URL was re-registered inside its cooldown (reregistration_too_soon)", body = Object),
+        (status = 507, description = "The catalog holds catalog.maxRegistered listings (GET /discovery/config) and takes no new URL (catalog_full)", body = Object)
     )
 )]
 async fn path_bazaar_register() {}

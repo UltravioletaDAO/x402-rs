@@ -159,10 +159,121 @@ pub fn match_manifest_prefix(url: &Url, manifest_host: &str, manifest_path: &str
     false
 }
 
+/// Services that answer a name with whatever address the name asks for, and
+/// change the answer between lookups (DNS rebinding). No check of one answer
+/// holds for the next, so every host under them is refused before DNS.
+const REBINDING_DOMAINS: [&str; 2] = ["rbndr.us", "1u.ms"];
+
+/// Why a host is refused without a DNS lookup ([`refuse_host`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRefusal {
+    /// An IP literal, or an alternate encoding of one, in a disallowed range.
+    DisallowedAddress,
+    /// A name that spells a disallowed address, which a wildcard-DNS service
+    /// (`nip.io`, `sslip.io`, ...) answers with that address.
+    SpelledAddress,
+    /// A host under a DNS-rebinding service.
+    RebindingService,
+}
+
+impl HostRefusal {
+    /// A stable token for logs.
+    pub fn code(self) -> &'static str {
+        match self {
+            HostRefusal::DisallowedAddress => "disallowed-address",
+            HostRefusal::SpelledAddress => "spelled-address",
+            HostRefusal::RebindingService => "rebinding-service",
+        }
+    }
+}
+
+/// What a host says about its target before any DNS lookup, when that is a
+/// target no outbound request may reach. Shared by registration
+/// ([`crate::discovery::DiscoveryRegistry::register`]) and the outbound
+/// checks ([`check_url_target`], the aggregator's redirects), so the address
+/// a URL is allowed to name is one rule:
+///
+/// - an IP literal (IPv4, or IPv6 in brackets) or an alternate encoding of an
+///   IPv4 (`0x7f000001`, `2130706433`) in a disallowed range;
+/// - a name with four labels or dash-separated parts in a row that read as
+///   the octets of a disallowed IPv4, wherever they sit
+///   (`169.254.169.254.nip.io`, `b-i323.169.254.169.254.nip.io`,
+///   `x-169-254-169-254.nip.io`);
+/// - under a wildcard-DNS service, the other spellings it answers: eight hex
+///   digits (`x-a9fea9fe.nip.io`) and an IPv6 address with `-` for `:`
+///   (`--1.sslip.io`);
+/// - any host under a DNS-rebinding service.
+///
+/// A name that spells a PUBLIC address is not refused: listings on
+/// `151-243-232-183.sslip.io` exist. Its lookup is still checked like any
+/// other ([`check_url_target`]).
+pub fn refuse_host(host: &url::Host<&str>) -> Option<HostRefusal> {
+    let disallowed_v4 = |ip: std::net::Ipv4Addr| is_disallowed_target_ip(&IpAddr::V4(ip));
+    match host {
+        url::Host::Ipv4(ip) => disallowed_v4(*ip).then_some(HostRefusal::DisallowedAddress),
+        url::Host::Ipv6(ip) => {
+            is_disallowed_target_ip(&IpAddr::V6(*ip)).then_some(HostRefusal::DisallowedAddress)
+        }
+        url::Host::Domain(domain) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            if host_as_encoded_ipv4(&domain).is_some_and(disallowed_v4) {
+                return Some(HostRefusal::DisallowedAddress);
+            }
+            if REBINDING_DOMAINS.iter().any(|s| is_under(&domain, s)) {
+                return Some(HostRefusal::RebindingService);
+            }
+            let parts: Vec<&str> = domain.split(['.', '-']).collect();
+            let octet =
+                |p: &str| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+            let spelled_v4 = parts.windows(4).any(|w| {
+                w.iter().all(|p| octet(p))
+                    && w.iter()
+                        .map(|p| p.parse::<u8>())
+                        .collect::<Result<Vec<u8>, _>>()
+                        .is_ok_and(|o| {
+                            disallowed_v4(std::net::Ipv4Addr::new(o[0], o[1], o[2], o[3]))
+                        })
+            });
+            if spelled_v4 {
+                return Some(HostRefusal::SpelledAddress);
+            }
+            let wildcard = crate::erc8004::agent_uri::wildcard_dns_domains()
+                .iter()
+                .any(|s| is_under(&domain, s));
+            if !wildcard {
+                return None;
+            }
+            let hex_v4 = parts.iter().any(|p| {
+                p.len() == 8
+                    && p.bytes().all(|b| b.is_ascii_hexdigit())
+                    && u32::from_str_radix(p, 16)
+                        .is_ok_and(|n| disallowed_v4(std::net::Ipv4Addr::from(n)))
+            });
+            let dashed_v6 = domain.split('.').any(|label| {
+                label.contains('-')
+                    && label
+                        .replace('-', ":")
+                        .parse::<std::net::Ipv6Addr>()
+                        .is_ok_and(|ip| is_disallowed_target_ip(&IpAddr::V6(ip)))
+            });
+            (hex_v4 || dashed_v6).then_some(HostRefusal::SpelledAddress)
+        }
+    }
+}
+
+/// `host` is `suffix` or a subdomain of it.
+fn is_under(host: &str, suffix: &str) -> bool {
+    host == suffix
+        || host
+            .strip_suffix(suffix)
+            .is_some_and(|rest| rest.ends_with('.'))
+}
+
 /// Validate a URL's scheme/userinfo/port, then resolve its host and confirm no
 /// resolved address is disallowed. Returns the pinned, vetted socket addresses
 /// to connect to. IP-literal hosts (including the alternate encodings the
-/// `url` crate may not normalize) are checked directly without DNS.
+/// `url` crate may not normalize) are checked directly without DNS, and so is
+/// every address a name spells ([`refuse_host`]).
 pub async fn check_url_target(url: &Url) -> Result<Vec<SocketAddr>, SecurityReject> {
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
@@ -171,22 +282,31 @@ pub async fn check_url_target(url: &Url) -> Result<Vec<SocketAddr>, SecurityReje
     if !url.username().is_empty() || url.password().is_some() {
         return Err(SecurityReject::Userinfo);
     }
-    let host = url.host_str().ok_or(SecurityReject::NoHost)?;
+    let parsed = url.host().ok_or(SecurityReject::NoHost)?;
     let port = url.port_or_known_default().ok_or(SecurityReject::Port(0))?;
     if !ALLOWED_PORTS.contains(&port) {
         return Err(SecurityReject::Port(port));
     }
 
-    // IP-literal host (canonical or alternate-encoded): check directly.
-    if let Some(ip) = host
-        .parse::<IpAddr>()
-        .ok()
-        .or_else(|| host_as_encoded_ipv4(host).map(IpAddr::V4))
-    {
-        if is_disallowed_target_ip(&ip) {
-            return Err(SecurityReject::DisallowedAddress(host.to_string()));
-        }
-        return Ok(vec![SocketAddr::new(ip, port)]);
+    // Everything the host says about its target without DNS is checked before
+    // any lookup: a name that spells a metadata address is not even resolved.
+    if let Some(refusal) = refuse_host(&parsed) {
+        tracing::info!(
+            host = %parsed,
+            reason = refusal.code(),
+            "refused an outbound target before any DNS lookup"
+        );
+        return Err(SecurityReject::DisallowedAddress(parsed.to_string()));
+    }
+
+    // IP-literal host (canonical or alternate-encoded): connect to it as is.
+    let host = match parsed {
+        url::Host::Ipv4(ip) => return Ok(vec![SocketAddr::new(IpAddr::V4(ip), port)]),
+        url::Host::Ipv6(ip) => return Ok(vec![SocketAddr::new(IpAddr::V6(ip), port)]),
+        url::Host::Domain(domain) => domain,
+    };
+    if let Some(ip) = host_as_encoded_ipv4(host) {
+        return Ok(vec![SocketAddr::new(IpAddr::V4(ip), port)]);
     }
 
     // DNS name: resolve, then reject if ANY resolved address is disallowed
@@ -488,41 +608,37 @@ pub(crate) fn redirect_hop(
 /// Redirect policy for a long-lived shared client (the aggregator, which fetches
 /// trusted hardcoded facilitator URLs but must not follow a redirect into an
 /// internal target). Cannot resolve DNS (the policy closure is sync), so it does
-/// URL-level checks only: reject IP-literal disallowed targets, userinfo,
+/// URL-level checks only: reject a host [`refuse_host`] refuses, userinfo,
 /// non-allowed ports, and cap the hop count. DNS-name redirect targets are
 /// vetted by the connector at connect time only for [`safe_get`]; for the
 /// aggregator's trusted sources this URL-level policy is the proportionate
 /// control (F15).
 pub fn aggregator_redirect_policy(max: usize) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= max {
+        if attempt.previous().len() >= max || !aggregator_may_follow(attempt.url()) {
             return attempt.stop();
-        }
-        let url = attempt.url();
-        let scheme = url.scheme();
-        if scheme != "http" && scheme != "https" {
-            return attempt.stop();
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return attempt.stop();
-        }
-        match url.port_or_known_default() {
-            Some(p) if ALLOWED_PORTS.contains(&p) => {}
-            _ => return attempt.stop(),
-        }
-        if let Some(host) = url.host_str() {
-            if let Some(ip) = host
-                .parse::<IpAddr>()
-                .ok()
-                .or_else(|| host_as_encoded_ipv4(host).map(IpAddr::V4))
-            {
-                if is_disallowed_target_ip(&ip) {
-                    return attempt.stop();
-                }
-            }
         }
         attempt.follow()
     })
+}
+
+/// Whether [`aggregator_redirect_policy`] follows a redirect to `url`: http(s),
+/// no userinfo, an allowed port, and a host [`refuse_host`] lets through.
+fn aggregator_may_follow(url: &Url) -> bool {
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if !url
+        .port_or_known_default()
+        .is_some_and(|p| ALLOWED_PORTS.contains(&p))
+    {
+        return false;
+    }
+    !url.host().is_some_and(|host| refuse_host(&host).is_some())
 }
 
 // ============================================================================
@@ -748,6 +864,105 @@ mod tests {
         // allowed public literal on 443 passes
         let u = Url::parse("https://93.184.216.34/x").unwrap();
         assert!(check_url_target(&u).await.is_ok());
+    }
+
+    /// The hosts that name a metadata, loopback or private target without DNS:
+    /// IPv6 literals in brackets, and the names a wildcard-DNS or rebinding
+    /// service answers with the address they spell.
+    const REFUSED_HOSTS: [(&str, HostRefusal); 13] = [
+        ("http://[::1]/", HostRefusal::DisallowedAddress),
+        ("http://[::ffff:a9fe:aa02]/", HostRefusal::DisallowedAddress),
+        (
+            "http://[::ffff:169.254.169.254]/x",
+            HostRefusal::DisallowedAddress,
+        ),
+        ("http://[::a9fe:a9fe]/", HostRefusal::DisallowedAddress),
+        (
+            "http://[64:ff9b::a9fe:a9fe]/",
+            HostRefusal::DisallowedAddress,
+        ),
+        (
+            "http://b-i323.169.254.169.254.nip.io/latest/",
+            HostRefusal::SpelledAddress,
+        ),
+        (
+            "http://169.254.169.254.nip.io/",
+            HostRefusal::SpelledAddress,
+        ),
+        (
+            "http://x-169-254-169-254.nip.io/",
+            HostRefusal::SpelledAddress,
+        ),
+        (
+            "http://172.31.0.1.nip.io:8080/",
+            HostRefusal::SpelledAddress,
+        ),
+        ("http://x-a9fea9fe.nip.io/", HostRefusal::SpelledAddress),
+        ("http://--1.sslip.io/", HostRefusal::SpelledAddress),
+        (
+            "http://08080808.a9fea9fe.rbndr.us/",
+            HostRefusal::RebindingService,
+        ),
+        ("http://a.1u.ms/", HostRefusal::RebindingService),
+    ];
+
+    /// Names that spell a PUBLIC address stay allowed: real listings use them.
+    const ALLOWED_HOSTS: [&str; 7] = [
+        "https://151-243-232-183.sslip.io/v1/time",
+        "https://95.216.126.169.sslip.io/v1/token-check",
+        "https://b6cdd3523fb5c6af-83-147-13-48.serveousercontent.com/v1/board",
+        "http://x-i323.8.8.8.8.nip.io/",
+        "http://x-08080808.nip.io/",
+        "https://api.example.com/v1/10-0-0",
+        "http://[2606:4700:4700::1111]/",
+    ];
+
+    #[test]
+    fn refuse_host_reads_every_spelling_of_a_disallowed_target() {
+        for (raw, want) in REFUSED_HOSTS {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(
+                refuse_host(&url.host().unwrap()),
+                Some(want),
+                "{raw} must be refused as {want:?}"
+            );
+        }
+        for raw in ALLOWED_HOSTS {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(refuse_host(&url.host().unwrap()), None, "{raw} must pass");
+        }
+    }
+
+    /// The aggregator follows no redirect to a host the rule refuses, and
+    /// still follows one to a public name.
+    #[test]
+    fn the_aggregator_follows_no_redirect_to_a_refused_host() {
+        for (raw, _) in REFUSED_HOSTS {
+            assert!(!aggregator_may_follow(&Url::parse(raw).unwrap()), "{raw}");
+        }
+        for raw in ALLOWED_HOSTS {
+            assert!(aggregator_may_follow(&Url::parse(raw).unwrap()), "{raw}");
+        }
+    }
+
+    /// Refused BEFORE any lookup: a name under `.invalid` never resolves, so
+    /// a `ResolutionFailed` would mean the guard asked DNS first.
+    #[tokio::test]
+    async fn check_url_target_refuses_a_spelled_target_without_dns() {
+        for raw in [
+            "http://169.254.169.254.metadata.invalid/",
+            "http://x-169-254-170-2.ecs.invalid/v2/credentials",
+            "http://[::ffff:a9fe:aa02]/",
+            "http://[::1]/",
+            "http://08080808.a9fea9fe.rbndr.us/",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            let got = check_url_target(&url).await;
+            assert!(
+                matches!(got, Err(SecurityReject::DisallowedAddress(_))),
+                "{raw} must be refused before DNS, got {got:?}"
+            );
+        }
     }
 
     #[test]

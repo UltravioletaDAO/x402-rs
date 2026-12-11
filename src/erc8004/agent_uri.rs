@@ -46,6 +46,13 @@ static RULES: Lazy<Rules> = Lazy::new(|| {
     serde_json::from_str(RULES_JSON).expect("config/erc8004_agent_uri_rules.json must parse")
 });
 
+/// The wildcard-DNS services of the rules (`nip.io`, `sslip.io`, ...): they
+/// answer a name that spells an address with that address. The Bazaar's
+/// outbound guard reads the same list (`discovery_security::refuse_host`).
+pub(crate) fn wildcard_dns_domains() -> &'static [String] {
+    &RULES.wildcard_dns_domains
+}
+
 /// One rule an `agentUri` breaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Violation {

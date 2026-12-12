@@ -84,8 +84,9 @@ pub enum DiscoveryError {
     #[error("Invalid URL: {0}")]
     InvalidUrl(String),
 
-    /// Invalid resource type
-    #[error("Invalid resource type: {0}. Expected: http, mcp, or a2a")]
+    /// Invalid resource type. Debug-formatted: it is the caller's text, and
+    /// this message is logged.
+    #[error("Invalid resource type: {0:?}. Expected: http, mcp, or a2a")]
     InvalidResourceType(String),
 
     /// No payment methods specified
@@ -3417,7 +3418,8 @@ impl DiscoveryRegistry {
     /// # Returns
     ///
     /// * `true` if a new resource was created
-    /// * `false` if an existing resource was updated
+    /// * `false` if an existing resource was updated, or if the catalog was
+    ///   full and took no new listing
     pub async fn track_settlement(
         &self,
         resource: DiscoveryResource,
@@ -3450,10 +3452,25 @@ impl DiscoveryRegistry {
 
             Ok(false)
         } else {
+            // A new listing only while the catalog has room, as for
+            // `register`: a settlement is one more way in, and the limit bounds
+            // what every full catalog read costs.
+            let limit = crate::discovery_config::max_registered();
+            if limit > 0 && resources.len() >= limit {
+                warn!(
+                    url = %url_key,
+                    held = resources.len(),
+                    limit = limit,
+                    "{}: no listing from this settlement, the catalog is full",
+                    crate::discovery_config::CATALOG_NEAR_LIMIT
+                );
+                return Ok(false);
+            }
+
             // New resource - register it
             info!(
                 url = %url_key,
-                resource_type = %resource.resource_type,
+                resource_type = ?resource.resource_type,
                 "Auto-registering resource from settlement (discoverable=true)"
             );
 
@@ -5453,9 +5470,14 @@ mod tests {
         let alerts = flat(include_str!(
             "../terraform/environments/production/alerts-bazaar-catalog.tf"
         ));
+        // The .tf writes the tab as `\t` inside the quoted phrase.
+        let pattern = format!(
+            "pattern=\"\\\"{}\\\"\"",
+            CATALOG_NEAR_LIMIT.replace('\t', "\\t")
+        );
         assert!(
-            alerts.contains(&format!("pattern=\"{CATALOG_NEAR_LIMIT}\"")),
-            "the catalog-limit alarm must count {CATALOG_NEAR_LIMIT}"
+            alerts.contains(&pattern),
+            "the catalog-limit alarm must count {CATALOG_NEAR_LIMIT:?}: {pattern}"
         );
         let main = flat(include_str!("../terraform/environments/production/main.tf"));
         assert!(
@@ -5498,6 +5520,33 @@ mod tests {
         );
         assert!(room.is_ok(), "{room:?}");
         assert_eq!(registry.count().await, 2);
+    }
+
+    /// A settlement brings no new listing into a full catalog: the limit holds
+    /// for every way in, and the line the alarm counts says why.
+    #[tokio::test]
+    async fn a_full_catalog_takes_no_listing_from_a_settlement() {
+        std::env::set_var("DISCOVERY_MAX_REGISTERED", "1");
+        let registry = DiscoveryRegistry::new();
+        let held = registry
+            .register(create_test_resource("https://held.example.com/x", None))
+            .await;
+        let settled = registry
+            .track_settlement(create_test_resource("https://paid.example.com/x", None))
+            .await;
+        let again = registry
+            .track_settlement(create_test_resource("https://held.example.com/x", None))
+            .await;
+        std::env::remove_var("DISCOVERY_MAX_REGISTERED");
+
+        assert!(held.is_ok());
+        assert!(matches!(settled, Ok(false)), "{settled:?}");
+        assert!(
+            matches!(again, Ok(false)),
+            "a held listing still counts its settlements"
+        );
+        assert_eq!(registry.count().await, 1);
+        assert!(registry.get("https://paid.example.com/x").await.is_none());
     }
 
     /// An IPv6 literal is checked as an address (`url.host()`, not

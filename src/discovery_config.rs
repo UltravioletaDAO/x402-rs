@@ -127,11 +127,13 @@ pub fn max_registered() -> usize {
 pub const DEFAULT_MAX_REGISTERED: u64 = 10_000;
 
 /// The message the catalog-limit alarm counts
-/// (`terraform/environments/production/alerts-bazaar-catalog.tf`): a bare
-/// token, as `receipts::store::STORE_FAILURE`. Written by every registration
-/// that leaves the catalog at or past 80 percent of [`max_registered`], and by
-/// every one refused because it is full.
-pub const CATALOG_NEAR_LIMIT: &str = "discovery_catalog_near_limit";
+/// (`terraform/environments/production/alerts-bazaar-catalog.tf`). Written by
+/// every registration that leaves the catalog at or past 80 percent of
+/// [`max_registered`], and by every new URL refused because it is full.
+///
+/// It carries a TAB. The request paths `handlers`' request-log tests cover
+/// write the text a caller sends escaped.
+pub const CATALOG_NEAR_LIMIT: &str = "discovery_catalog_near_limit\tcatalog";
 
 /// Whether `held` listings are at or past 80 percent of `limit` (`0`: no limit).
 pub fn near_registration_limit(held: usize, limit: usize) -> bool {

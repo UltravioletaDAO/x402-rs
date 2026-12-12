@@ -15408,6 +15408,7 @@ dependencies = [
  "http-body-util",
  "jsonschema",
  "k256 0.13.4",
+ "libc",
  "near-chain-configs",
  "near-crypto",
  "near-jsonrpc-client",

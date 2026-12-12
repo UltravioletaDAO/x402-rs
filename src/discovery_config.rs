@@ -131,11 +131,8 @@ pub const DEFAULT_MAX_REGISTERED: u64 = 10_000;
 /// every registration that leaves the catalog at or past 80 percent of
 /// [`max_registered`], and by every new URL refused because it is full.
 ///
-/// It carries a TAB, so nobody else can write it into the log. Request bodies
-/// are logged as JSON, which escapes a tab as `\t`, and URLs as serialized,
-/// which never hold a raw tab; CloudWatch matches only the raw character
-/// (checked with `aws logs test-metric-filter` against all three). A bare
-/// word was one `POST /verify` body away from setting the alarm off.
+/// It carries a TAB. Text a request carries is logged escaped, so the raw
+/// character is this line's (`handlers`' request-log tests).
 pub const CATALOG_NEAR_LIMIT: &str = "discovery_catalog_near_limit\tcatalog";
 
 /// Whether `held` listings are at or past 80 percent of `limit` (`0`: no limit).

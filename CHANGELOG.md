@@ -20,12 +20,15 @@
 - A settlement no longer brings a new listing into a full catalog: the
   `DISCOVERY_MAX_REGISTERED` limit now holds for listings registered from a
   discoverable settlement too, as for `POST /discovery/register`.
-- The line the `discovery-catalog-near-limit` alarm counts carries a tab, so
-  a request cannot write it into the log: request bodies are logged as JSON
-  and URLs as serialized, and neither holds a raw tab. The type a
-  registration submits is logged escaped before it is validated. The alarm
-  stays in ALARM for a day after the last hour that breached, instead of
-  alternating with OK every quiet hour.
+- The `discovery-catalog-near-limit` alarm stays in ALARM for a day after
+  the last hour that breached, instead of alternating with OK every quiet
+  hour, and the line it counts changed.
+
+### Logging
+
+- Text a request carries is written to the log escaped: the payload of a
+  malformed `/verify`, deserialization errors on `/verify` and `/settle`, and
+  the type a registration submits.
 - `/skill.md` and `/llms-full.txt` list `409 catalog_full`, and say which
   hosts registration refuses.
 

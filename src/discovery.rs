@@ -85,7 +85,7 @@ pub enum DiscoveryError {
     InvalidUrl(String),
 
     /// Invalid resource type. Debug-formatted: it is the caller's text, and
-    /// this message is logged (`discovery_config::CATALOG_NEAR_LIMIT`).
+    /// this message is logged.
     #[error("Invalid resource type: {0:?}. Expected: http, mcp, or a2a")]
     InvalidResourceType(String),
 

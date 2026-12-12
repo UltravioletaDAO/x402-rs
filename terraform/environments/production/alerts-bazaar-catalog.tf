@@ -6,11 +6,8 @@
 # "Deploy observability" step in .github/workflows/ci.yaml.
 #
 # Filter-pattern note: the token (discovery_config::CATALOG_NEAR_LIMIT) carries a TAB,
-# written here as \t inside the quoted phrase. Nobody else can put that in the log:
-# request bodies are logged as JSON, which escapes a tab, and URLs as serialized, which
-# never hold one; `aws logs test-metric-filter` matches this pattern on the real line only.
-# A bare word was one POST /verify body away from setting the alarm off. src/discovery.rs
-# tests hold the token, this pattern and the limit in main.tf together.
+# written here as \t inside the quoted phrase. src/discovery.rs tests hold the token,
+# this pattern and the limit in main.tf together.
 #
 # One hour of breaching keeps the alarm in ALARM for a day (24 periods, any one of them):
 # while the catalog sits past 80 percent it does not flip to OK and back with every quiet

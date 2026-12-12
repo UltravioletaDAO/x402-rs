@@ -3137,8 +3137,8 @@ pub async fn post_discovery_register(
     Json(request): Json<RegisterResourceRequest>,
 ) -> impl IntoResponse {
     let url = request.url.to_string();
-    // `?`, not `%`: the type is still the caller's text here, and Debug
-    // escapes what Display would write raw (discovery_config::CATALOG_NEAR_LIMIT).
+    // `?`, not `%`: the type is still the caller's text here; Debug writes it
+    // escaped.
     info!(url = %url, resource_type = ?request.resource_type, "Registering new resource");
 
     let resource = request.into_resource();
@@ -4818,7 +4818,13 @@ where
             match serde_json::from_str::<VerifyRequest>(body_str) {
                 Ok(v1_req) => VerifyRequestEnvelope::V1(v1_req),
                 Err(_) => {
-                    error!("Failed to deserialize VerifyRequest (v1 or v2): {}", e);
+                    // Debug, not Display, here and below: a deserialization
+                    // error and the payload carry the caller's text, which the
+                    // log must hold escaped.
+                    error!(
+                        "Failed to deserialize VerifyRequest (v1 or v2): {:?}",
+                        e.to_string()
+                    );
                     // Log first 2000 chars of the payload for debugging.
                     // SECURITY (audit 4B.1): use a char-safe boundary -- `&body_str[..2000]`
                     // panics when byte 2000 falls inside a multi-byte UTF-8 char, which an
@@ -4834,7 +4840,7 @@ where
                     } else {
                         body_str.to_string()
                     };
-                    warn!("Received payload: {}", truncated);
+                    warn!("Received payload: {:?}", truncated);
                     return (
                         StatusCode::BAD_REQUEST,
                         Json(json!({
@@ -5234,7 +5240,7 @@ mod invalid_body_hint_tests {
 /// This extracts field-level information from the raw JSON to help debug malformed requests.
 fn log_settle_deserialization_error(body_str: &str, e: &serde_json::Error) {
     error!("Error details:");
-    error!("  - Error message: {}", e.to_string());
+    error!("  - Error message: {:?}", e.to_string());
 
     // Try to extract more specific information about the error
     let error_msg = e.to_string();
@@ -5276,7 +5282,7 @@ fn log_settle_deserialization_error(body_str: &str, e: &serde_json::Error) {
                                 serde_json::Value::Object(_) => "object",
                                 serde_json::Value::Null => "null",
                             };
-                            error!("  - {}: {} = {:?}", key, value_type, value);
+                            error!("  - {:?}: {} = {:?}", key, value_type, value);
 
                             // Highlight specific problematic fields
                             if key == "validAfter" || key == "validBefore" {
@@ -5319,7 +5325,10 @@ fn log_settle_deserialization_error(body_str: &str, e: &serde_json::Error) {
             }
         }
         Err(json_err) => {
-            error!("Raw JSON is malformed and cannot be parsed: {}", json_err);
+            error!(
+                "Raw JSON is malformed and cannot be parsed: {:?}",
+                json_err.to_string()
+            );
         }
     }
 }
@@ -5970,8 +5979,9 @@ where
                 Err(deser_err) => {
                     // Log detailed error for debugging
                     error!("[FAIL] Deserialization FAILED for both v1 and v2 formats");
-                    error!("v2 Serde error: {}", e);
-                    error!("v1 Serde error: {}", deser_err);
+                    // Debug: the errors quote the caller's text.
+                    error!("v2 Serde error: {:?}", e.to_string());
+                    error!("v1 Serde error: {:?}", deser_err.to_string());
                     log_settle_deserialization_error(body_str, &deser_err);
                     debug!("=== END SETTLE REQUEST DEBUG ===");
                     return (
@@ -17419,9 +17429,7 @@ mod discovery_handler_tests {
         }
     }
 
-    /// A caller cannot write the line the catalog-limit alarm counts: the
-    /// token's tab reaches the log escaped from a submitted type and encoded
-    /// from a submitted URL.
+    /// What a registration submits reaches the log escaped.
     #[tokio::test]
     async fn a_registration_cannot_write_the_catalog_limit_token() {
         use crate::discovery_config::CATALOG_NEAR_LIMIT;
@@ -17437,7 +17445,7 @@ mod discovery_handler_tests {
         tracing::callsite::rebuild_interest_cache();
 
         let request: RegisterResourceRequest = serde_json::from_value(json!({
-            "url": format!("https://forge.example/{CATALOG_NEAR_LIMIT}"),
+            "url": format!("https://registrant.example/{CATALOG_NEAR_LIMIT}"),
             "type": CATALOG_NEAR_LIMIT,
             "description": CATALOG_NEAR_LIMIT,
             "accepts": [{
@@ -17860,6 +17868,74 @@ mod settle_idempotency_tests {
     }
 
     const BODY: &str = r#"{"x402Version":1,"paymentPayload":{"network":"base"},"paymentRequirements":{"network":"base"}}"#;
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What a malformed request carries reaches the log escaped.
+    #[tokio::test]
+    async fn a_malformed_request_reaches_the_log_escaped() {
+        use crate::discovery_config::CATALOG_NEAR_LIMIT;
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::callsite::rebuild_interest_cache();
+
+        let post = |uri: &'static str, body: String| async move {
+            router()
+                .await
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .header("x-forwarded-for", "203.0.113.7")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        };
+        let not_json = post("/verify", CATALOG_NEAR_LIMIT.to_string()).await;
+        let named = serde_json::json!({
+            "x402Version": 1,
+            "paymentPayload": {
+                "x402Version": 1,
+                "scheme": CATALOG_NEAR_LIMIT,
+                "network": "base",
+                "payload": {}
+            },
+            "paymentRequirements": { "scheme": CATALOG_NEAR_LIMIT, "network": "base" }
+        })
+        .to_string();
+        let verify = post("/verify", named.clone()).await;
+        let settle = post("/settle", named).await;
+
+        assert_eq!(not_json, StatusCode::BAD_REQUEST);
+        assert_eq!(verify, StatusCode::BAD_REQUEST);
+        assert_eq!(settle, StatusCode::BAD_REQUEST);
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("Received payload"), "{log}");
+        assert!(log.contains("Serde error"), "{log}");
+        assert!(!log.contains(CATALOG_NEAR_LIMIT), "{log}");
+    }
 
     /// The response a first settle would have cached.
     fn cached() -> String {

@@ -4616,7 +4616,7 @@ where
                     });
                 }
                 Err(e) => {
-                    error!(error = %e, "FHE verification failed");
+                    error!(error = ?e.to_string(), "FHE verification failed");
                     return Some(AltSchemeOutcome {
                         response: (
                             StatusCode::BAD_GATEWAY,
@@ -4671,7 +4671,7 @@ where
                     });
                 }
                 Err(e) => {
-                    error!(error = %e, "Upto verification failed");
+                    error!(error = ?e.to_string(), "Upto verification failed");
                     return Some(AltSchemeOutcome {
                         response: (
                             StatusCode::BAD_REQUEST,
@@ -4775,7 +4775,7 @@ where
                     });
                 }
                 Err(e) => {
-                    error!(error = %e, "Escrow verification failed");
+                    error!(error = ?e.to_string(), "Escrow verification failed");
                     return Some(AltSchemeOutcome {
                         response: (
                             StatusCode::BAD_REQUEST,
@@ -5511,12 +5511,12 @@ where
             });
         match lookup_result {
             Ok(Some(record)) if record.request_hash == hash => {
-                info!(idempotency_key = %key, "Serving cached /settle response");
+                info!(idempotency_key = ?key, "Serving cached /settle response");
                 let parsed: SettleResponse = match serde_json::from_str(&record.response_json) {
                     Ok(r) => r,
                     Err(e) => {
                         warn!(
-                            idempotency_key = %key,
+                            idempotency_key = ?key,
                             error = %e,
                             "Cached idempotency record could not be parsed; re-running settle"
                         );
@@ -5558,7 +5558,7 @@ where
                 let correlation_id = uuid::Uuid::new_v4();
                 warn!(
                     %correlation_id,
-                    idempotency_key = %key,
+                    idempotency_key = ?key,
                     "Idempotency-Key reused with different body"
                 );
                 return (
@@ -5571,7 +5571,7 @@ where
                     .into_response();
             }
             Ok(None) => {
-                debug!(idempotency_key = %key, "Idempotency cache miss");
+                debug!(idempotency_key = ?key, "Idempotency cache miss");
             }
             Err(e) => {
                 // Fail closed — refusing to settle is safer than risking a
@@ -5579,7 +5579,7 @@ where
                 let correlation_id = uuid::Uuid::new_v4();
                 error!(
                     %correlation_id,
-                    idempotency_key = %key,
+                    idempotency_key = ?key,
                     error = %e,
                     "Idempotency store unavailable; refusing to settle"
                 );
@@ -5726,7 +5726,7 @@ where
                     });
                 }
                 Err(e) => {
-                    error!(error = %e, "Upto settlement failed");
+                    error!(error = ?e.to_string(), "Upto settlement failed");
                     let typed = match &e {
                         crate::upto::UptoError::SettlementUnconfirmed(tx, network) => {
                             Some((tx, *network))
@@ -5845,7 +5845,7 @@ where
                     });
                 }
                 Err(e) => {
-                    error!(error = %e, "Escrow scheme settlement failed");
+                    error!(error = ?e.to_string(), "Escrow scheme settlement failed");
                     // What actually went wrong, by stage and reason. The
                     // boolean this replaced answered only "node or caller?",
                     // and answered it wrong for the single condition that
@@ -6413,7 +6413,7 @@ fn cache_settle_success(idempotency_key: &str, request_hash: &str, response_json
             // tokio::spawn so we don't hold a non-Send future across
             // the /settle handler's await points.
             warn!(
-                idempotency_key = %key_for_log,
+                idempotency_key = ?key_for_log,
                 error = %e,
                 "Failed to cache /settle response for idempotency"
             );
@@ -6457,7 +6457,7 @@ fn cache_typed_settle_success(
     match replayable_settle_json(response) {
         Some(json) => cache_settle_success(key, hash, json),
         None => warn!(
-            idempotency_key = %key,
+            idempotency_key = ?key,
             "Settle response does not replay byte-identical; not cached for idempotency"
         ),
     }
@@ -6817,7 +6817,7 @@ where
             (StatusCode::OK, Json(json!(state_response))).into_response()
         }
         Err(e) => {
-            error!(error = %e, "Escrow state query failed");
+            error!(error = ?e.to_string(), "Escrow state query failed");
             if let Some((status, token, detail, retry_after)) = typed_escrow_parts(&e) {
                 let mut resp = (
                     status,
@@ -17897,22 +17897,23 @@ mod settle_idempotency_tests {
         let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::callsite::rebuild_interest_cache();
 
-        let post = |uri: &'static str, body: String| async move {
+        let post_keyed = |uri: &'static str, body: String, key: Option<&'static str>| async move {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "203.0.113.7");
+            if let Some(key) = key {
+                request = request.header("idempotency-key", key);
+            }
             router()
                 .await
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri(uri)
-                        .header("content-type", "application/json")
-                        .header("x-forwarded-for", "203.0.113.7")
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
+                .oneshot(request.body(Body::from(body)).unwrap())
                 .await
                 .unwrap()
                 .status()
         };
+        let post = |uri: &'static str, body: String| post_keyed(uri, body, None);
         let not_json = post("/verify", CATALOG_NEAR_LIMIT.to_string()).await;
         let named = serde_json::json!({
             "x402Version": 1,
@@ -17928,12 +17929,63 @@ mod settle_idempotency_tests {
         let verify = post("/verify", named.clone()).await;
         let settle = post("/settle", named).await;
 
+        // The schemes that read the network themselves, and a settle's key.
+        std::env::set_var("ENABLE_UPTO", "true");
+        std::env::set_var("ENABLE_PAYMENT_OPERATOR", "true");
+        let terms = serde_json::json!({
+            "scheme": "upto", "network": CATALOG_NEAR_LIMIT, "amount": "1000000",
+            "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "payTo": "0xabcdef0123456789abcdef0123456789abcdef01", "maxTimeoutSeconds": 60,
+        });
+        let upto = serde_json::json!({
+            "x402Version": 2,
+            "paymentPayload": {
+                "x402Version": 2,
+                "accepted": terms,
+                "payload": {
+                    "permit2Authorization": {
+                        "deadline": "1900000000",
+                        "from": "0x1111111111111111111111111111111111111111",
+                        "nonce": "1",
+                        "permitted": {
+                            "token": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                            "amount": "1000000"
+                        },
+                        "spender": "0x2222222222222222222222222222222222222222",
+                        "witness": {
+                            "to": "0xabcdef0123456789abcdef0123456789abcdef01",
+                            "validAfter": "0"
+                        },
+                    },
+                    "signature": format!("0x{}", "11".repeat(65)),
+                },
+            },
+            "paymentRequirements": terms,
+        })
+        .to_string();
+        let mut escrow: serde_json::Value = serde_json::from_str(&escrow_body(7)).unwrap();
+        escrow["paymentRequirements"]["network"] = CATALOG_NEAR_LIMIT.into();
+        let upto_verify = post("/verify", upto).await;
+        let escrow_verify = post("/verify", escrow.to_string()).await;
+        let _ = post_keyed("/settle", BODY.to_string(), Some(CATALOG_NEAR_LIMIT)).await;
+        std::env::remove_var("ENABLE_UPTO");
+        std::env::remove_var("ENABLE_PAYMENT_OPERATOR");
+
         assert_eq!(not_json, StatusCode::BAD_REQUEST);
         assert_eq!(verify, StatusCode::BAD_REQUEST);
         assert_eq!(settle, StatusCode::BAD_REQUEST);
+        assert!(upto_verify.is_client_error() || upto_verify.is_server_error());
+        assert!(escrow_verify.is_client_error() || escrow_verify.is_server_error());
         let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-        assert!(log.contains("Received payload"), "{log}");
-        assert!(log.contains("Serde error"), "{log}");
+        for exercised in [
+            "Received payload",
+            "Serde error",
+            "Upto verification failed",
+            "Escrow verification failed",
+            "idempotency_key",
+        ] {
+            assert!(log.contains(exercised), "{exercised} not logged:\n{log}");
+        }
         assert!(!log.contains(CATALOG_NEAR_LIMIT), "{log}");
     }
 

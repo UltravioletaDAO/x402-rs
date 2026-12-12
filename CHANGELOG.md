@@ -27,7 +27,8 @@
 ### Logging
 
 - Text a request carries is written to the log escaped: the payload of a
-  malformed `/verify`, deserialization errors on `/verify` and `/settle`, and
+  malformed `/verify`, deserialization errors on `/verify` and `/settle`, the
+  errors of the `upto` and escrow schemes, a settle's `Idempotency-Key`, and
   the type a registration submits.
 - `/skill.md` and `/llms-full.txt` list `409 catalog_full`, and say which
   hosts registration refuses.

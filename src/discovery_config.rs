@@ -131,8 +131,8 @@ pub const DEFAULT_MAX_REGISTERED: u64 = 10_000;
 /// every registration that leaves the catalog at or past 80 percent of
 /// [`max_registered`], and by every new URL refused because it is full.
 ///
-/// It carries a TAB. Text a request carries is logged escaped, so the raw
-/// character is this line's (`handlers`' request-log tests).
+/// It carries a TAB. The request paths `handlers`' request-log tests cover
+/// write the text a caller sends escaped.
 pub const CATALOG_NEAR_LIMIT: &str = "discovery_catalog_near_limit\tcatalog";
 
 /// Whether `held` listings are at or past 80 percent of `limit` (`0`: no limit).

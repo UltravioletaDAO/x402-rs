@@ -31,7 +31,7 @@ use super::types::*;
 /// Validates off-chain constraints (scheme, amounts, addresses, time), screens
 /// the payer and the recipient against the compliance lists, and checks
 /// on-chain constraints (Permit2 allowance, balance, settlement simulation).
-#[instrument(skip_all, err)]
+#[instrument(skip_all, err(Debug))]
 pub async fn verify_upto<F>(body: &str, facilitator: &F) -> Result<serde_json::Value, UptoError>
 where
     F: Facilitator + HasProviderMap,
@@ -112,7 +112,7 @@ where
 /// <= the authorized max in `paymentPayload.accepted.amount`.
 ///
 /// If the actual amount is zero, no on-chain transaction is submitted.
-#[instrument(skip_all, err)]
+#[instrument(skip_all, err(Debug))]
 pub async fn settle_upto<F>(body: &str, facilitator: &F) -> Result<UptoSettleResponse, UptoError>
 where
     F: Facilitator + HasProviderMap,

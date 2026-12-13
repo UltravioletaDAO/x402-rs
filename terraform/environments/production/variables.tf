@@ -106,9 +106,9 @@ variable "task_cpu" {
 }
 
 variable "task_memory" {
-  description = "Fargate task memory in MB. 1024 since COSTO-X402 (B3): max observed use was 16.5 % of 2048 (~340 MB), and no container in the task sets its own hard limit. Must stay a valid Fargate pair with task_cpu (512 -> 1024..4096)."
+  description = "Fargate task memory in MB. 1024 from COSTO-X402 (B3, 2026-10-06: max observed use was 16.5 % of 2048, ~340 MB) to 2026-12: by then a task started at ~40 % of 1024 with the Bazaar catalog loaded (~7 800 listings), climbed with each full read of it and was replaced at the limit, so 2048 again. No container in the task sets its own hard limit. Must stay a valid Fargate pair with task_cpu (512 -> 1024..4096)."
   type        = number
-  default     = 1024
+  default     = 2048
 }
 
 variable "desired_count" {

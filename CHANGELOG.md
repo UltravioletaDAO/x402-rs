@@ -1,6 +1,6 @@
 # Changelog
 
-## [2.61.0] - 2026-12-05
+## [2.61.0] - 2026-12-14
 
 ### exact: Permit2 asset transfer method on EVM
 
@@ -70,6 +70,83 @@
   cannot be read refuse (`Compliance screening unavailable`).
 - `upto` reads the Permit2 allowance, the payer's balance and the proxy's code
   through the shared `permit2` module; the move changes none of its answers.
+
+## [2.60.5] - 2026-12-11
+
+### Memory
+
+- Freed heap goes back to the system: a background task calls glibc's
+  `malloc_trim(0)` on a blocking thread every `MALLOC_TRIM_SECS` (30 by
+  default; `0` turns it off) and logs at info when a trim returns 64 MB or
+  more, with the resident memory before and after. A full read of the Bazaar
+  catalog peaks near 600 MB and glibc kept what it freed, so each task's
+  memory climbed in steps after every reload and never came down, at 1024 MB
+  and again at 2048 MB. Replayed on a copy of the production catalog, a round
+  of full reads leaves the process at 204 MB with a trim after it instead of
+  982 MB; a trim takes about 21 ms. Only on Linux with glibc, which the image
+  runs; elsewhere it does nothing.
+
+### Bazaar catalog limit
+
+- A settlement no longer brings a new listing into a full catalog: the
+  `DISCOVERY_MAX_REGISTERED` limit now holds for listings registered from a
+  discoverable settlement too, as for `POST /discovery/register`.
+- The `discovery-catalog-near-limit` alarm stays in ALARM for a day after
+  the last hour that breached, instead of alternating with OK every quiet
+  hour, and the line it counts changed.
+
+### Logging
+
+- Text a request carries is written to the log escaped: the payload of a
+  malformed `/verify`, deserialization errors on `/verify` and `/settle`, the
+  errors of the `upto` and escrow schemes, a settle's `Idempotency-Key`, and
+  the type a registration submits.
+- `/skill.md` and `/llms-full.txt` list `409 catalog_full`, and say which
+  hosts registration refuses.
+
+## [2.60.4] - 2026-12-11
+
+### Bazaar catalog memory
+
+- Registrations queued behind each other are saved to the catalog together:
+  one read and one write of the stored catalog for the lot, where each
+  registration used to read and rewrite all of it.
+- A task holds one whole copy of the catalog in flight at a time. A
+  registration's read-modify-write and the refresh that follows another
+  task's write wait for each other instead of each parsing its own copy side
+  by side. Replayed on a copy of the production catalog (7 769 listings), the
+  memory a task settles at goes from 982 MB to 761 MB with the hourly
+  snapshot running alongside every read, and to 600 MB without it.
+- `POST /discovery/register` takes no new URL once the catalog holds
+  `DISCOVERY_MAX_REGISTERED` listings (10 000, set in the production task
+  and published as `GET /discovery/config` `catalog.maxRegistered`): it
+  answers `409` with `errorCode: catalog_full` and the limit. A URL already
+  held is still re-registered, and nothing held is removed.
+  `DISCOVERY_MAX_RESOURCES` bounds aggregated copies only; a registered
+  listing is never evicted, so registrations had no bound. At the rates
+  since mid-November the limit lasts between about ten days and a month, so
+  a new alarm (`discovery-catalog-near-limit`) fires once the catalog holds
+  80 percent of it, and on every refusal at it.
+
+### Bazaar outbound guard
+
+- One rule says which hosts no outbound request may target, checked before
+  any DNS lookup, and it is shared by registration, the health prober and
+  the aggregator's redirects (`refuse_host`):
+  - an IP literal is checked as an address, IPv6 in brackets included
+    (`[::1]`, `[::ffff:10.11.12.13]`);
+  - a name that spells a private, loopback, link-local or metadata address is
+    refused like the address (`10.11.12.13.nip.io`,
+    `x-169-254-0-9.nip.io`; on wildcard-DNS services also the hex and
+    IPv6 spellings, `x-0a0b0c0d.nip.io`, `fe80--9.sslip.io`);
+  - every host under a DNS-rebinding service is refused.
+  A name that spells a public address (`8-8-4-4.sslip.io`) registers
+  and is probed as before. The import filter, and the retention pass that
+  applies it to what is stored, are unchanged: the prober classes a stored
+  listing the rule refuses as unprobeable without any lookup, and nothing
+  stored is removed for it.
+- An IPv6 address that carries an IPv4 one (IPv4-compatible, NAT64
+  `64:ff9b::/96`) is checked as that IPv4, like an IPv4-mapped one already was.
 
 ## [2.60.3] - 2026-12-01
 

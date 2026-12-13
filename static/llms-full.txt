@@ -1283,7 +1283,7 @@ branch on the status and on `error`; a re-registration's carry `errorCode` too:
 
 | You see | It means |
 |---|---|
-| `400` `Invalid URL` | not http(s), credentials in the URL, or a private, loopback or link-local IP literal |
+| `400` `Invalid URL` | not http(s), credentials in the URL, a private, loopback or link-local IP literal (IPv6 included), a host name that spells one (`10.11.12.13.nip.io`), or a host under a DNS-rebinding service |
 | `400` `Invalid resource type` | `type` must be `http`, `mcp` or `a2a` (`facilitator` also exists, and is the only type allowed an empty `accepts`) |
 | `400` `No payment methods specified` | `accepts` is empty |
 | `200` `"updated": true` | the URL was already listed and its live 402 makes every offer you submitted at the amount you submitted, and no offer the listing declares that you left out: the listing now carries your offers as the 402 makes them (their `extra` and `maxTimeoutSeconds` too) -- a new amount, an option the 402 no longer makes dropped, an offer moved to another network for the same `payTo` -- and keeps its own description, `metadata` and `extensions`, which a re-registration does not read (`"updated": false` when the terms were already these) |
@@ -1292,6 +1292,7 @@ branch on the status and on `error`; a re-registration's carry `errorCode` too:
 | `409` `reregistration_recipient_change` | a `payTo` the listing does not already declare: a re-registration never changes who is paid (`reregistration_live_recipient_undeclared`: the 402 pays a recipient that you, or the listing, do not declare, on a network you, or it, declare) |
 | `409` `reregistration_listing_held` | the health prober holds the listing; only two clean probes in a row lift a hold |
 | `409` `reregistration_feed_copy` | the listing is a copy from a feed (`source` `aggregated` or `crawled`): its terms follow that source, so change them there |
+| `409` `catalog_full` | a new URL while the catalog holds `catalog.maxRegistered` listings of `GET /discovery/config` (`limit` in the body); a URL already listed is still re-registered as below |
 | `422` `reregistration_no_live_402` | already listed, and the URL did not answer with a readable 402 offering a payment (`reregistration_live_402_conflict`: its `PAYMENT-REQUIRED` header and its body quote the same offer at different amounts) |
 | `429` | registration has its own, much slower bucket (see `/auth.md`); `reregistration_too_soon` is one re-registration per URL per `registration.reregisterCooldownSeconds` of `GET /discovery/config` |
 

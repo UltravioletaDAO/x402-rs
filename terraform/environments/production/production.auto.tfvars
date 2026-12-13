@@ -78,7 +78,7 @@ ecs_tasks_in_public_subnets = true
 
 # ECS task sizing
 task_cpu    = 512  # 0.5 vCPU (COSTO-X402 B3; revert to 1024 if the boot log says workers=1)
-task_memory = 1024 # 1 GB   (COSTO-X402 B3; revert to 2048 together with task_cpu)
+task_memory = 2048 # 2 GB   (1 GB under COSTO-X402 B3 until 2026-12; the Bazaar catalog outgrew it)
 
 # desired_count carries `ignore_changes` on aws_ecs_service.facilitator (main.tf),
 # so Terraform never writes it and this value cannot move the running count.

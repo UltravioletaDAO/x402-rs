@@ -323,7 +323,7 @@ fn token_entry(
             .map(|(name, version)| json!({ "name": name, "version": version })),
         _ => None,
     };
-    json!({
+    let mut entry = json!({
         "symbol": symbol,
         "address": address,
         "decimals": published["decimals"].clone(),
@@ -332,7 +332,16 @@ fn token_entry(
         "icon": meta
             .and_then(|m| m.icon.as_deref())
             .map(|stem| format!("{public_url}/{stem}.png")),
-    })
+    });
+    // A token paid only through Permit2 says so, as `/supported` does: a
+    // buyer reading this document must not sign EIP-3009 for it.
+    if let Some(method) = published
+        .get("assetTransferMethod")
+        .filter(|method| !method.is_null())
+    {
+        entry["assetTransferMethod"] = method.clone();
+    }
+    entry
 }
 
 #[cfg(test)]
@@ -445,6 +454,36 @@ mod tests {
                 assert_eq!(template.matches(placeholder).count(), 1, "{id}: {template}");
             }
         }
+    }
+
+    /// CAUD (Polygon) is paid only through Permit2, and its entry says so.
+    #[test]
+    fn a_permit2_only_token_says_so() {
+        let tokens =
+            serde_json::to_value(crate::network::exact_payment_tokens(Network::Polygon)).unwrap();
+        let v1: Vec<Value> = tokens
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|token| token.get("assetTransferMethod").is_none())
+            .cloned()
+            .collect();
+        let supported = json!({"kinds": [
+            {"x402Version": 1, "scheme": "exact", "network": "polygon", "extra": {"tokens": v1}},
+            {"x402Version": 2, "scheme": "exact", "network": "eip155:137", "extra": {"tokens": tokens}},
+        ]});
+        let doc = document(&supported, catalog(), DEFAULT_PUBLIC_URL);
+        let polygon = row(&doc, "polygon");
+        let listed = polygon["tokens"].as_array().unwrap();
+        let caud: Vec<&Value> = listed.iter().filter(|t| t["symbol"] == "CAUD").collect();
+        assert_eq!(caud.len(), 1, "{listed:?}");
+        assert_eq!(caud[0]["assetTransferMethod"], "permit2");
+        assert_eq!(caud[0]["decimals"], 8);
+        assert_eq!(caud[0]["usdPegged"], false);
+        assert!(listed
+            .iter()
+            .filter(|t| t["symbol"] != "CAUD")
+            .all(|t| t.get("assetTransferMethod").is_none()));
     }
 
     /// What production serves on the three chains the JSON had wrong, and the

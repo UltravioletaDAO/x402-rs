@@ -405,6 +405,15 @@ pub enum FacilitatorLocalError {
     /// The string is which limit refused it, for the logs.
     #[error("recipient_not_registered: {1}")]
     RecipientNotRegistered(MixedAddress, String),
+    /// A verdict on the payment, named by a stable token from a closed set
+    /// (`crate::permit2::exact`'s refusals): the caller gets `code` as its
+    /// `invalidReason`, and `detail` stays in the server log.
+    #[error("{code}: {detail}")]
+    Refused {
+        payer: MixedAddress,
+        code: &'static str,
+        detail: String,
+    },
     /// Other errors.
     #[error("{0}")]
     Other(String),

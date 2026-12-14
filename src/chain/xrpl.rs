@@ -1402,6 +1402,7 @@ pub fn payment_tokens(network: Network) -> Vec<SupportedTokenInfo> {
             token: TokenType::Usdc,
             address: usdc.0.asset.address.clone(),
             decimals: usdc.0.decimals,
+            asset_transfer_method: None,
         });
     }
 
@@ -1410,6 +1411,7 @@ pub fn payment_tokens(network: Network) -> Vec<SupportedTokenInfo> {
         token: TokenType::Rlusd,
         address: rlusd_asset.address.clone(),
         decimals: 6, // RLUSD uses 6 decimal places on XRPL
+        asset_transfer_method: None,
     });
 
     // Native XRP
@@ -1417,6 +1419,7 @@ pub fn payment_tokens(network: Network) -> Vec<SupportedTokenInfo> {
         token: TokenType::Xrp,
         address: xrp_asset.address.clone(),
         decimals: 6, // 1 XRP = 1_000_000 drops (6 decimal places)
+        asset_transfer_method: None,
     });
 
     tokens

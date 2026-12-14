@@ -165,6 +165,11 @@ pub enum TokenType {
     /// Robinhood Chain, which has no native Circle USDC.
     #[serde(rename = "usdg")]
     Usdg,
+    /// Cloud AUD (8 decimals): one CAUD is one Australian dollar. On Polygon
+    /// only, and without EIP-3009 or EIP-2612: `exact` moves it through
+    /// Permit2 (`assetTransferMethod: "permit2"`), never anything else.
+    #[serde(rename = "caud")]
+    Caud,
     /// Ripple USD stablecoin on XRPL (6 decimals). XRPL-only; no EVM deployment.
     #[serde(rename = "rlusd")]
     Rlusd,
@@ -206,6 +211,7 @@ impl TokenType {
             TokenType::Pyusd => 6,
             TokenType::Usdt => 6,
             TokenType::Usdg => 6,
+            TokenType::Caud => 8,
             TokenType::Rlusd => 6,
             TokenType::Xrp => 6, // 1 XRP = 1_000_000 drops
         }
@@ -223,6 +229,7 @@ impl TokenType {
             TokenType::Pyusd => "PYUSD",
             TokenType::Usdt => "USDT",
             TokenType::Usdg => "USDG",
+            TokenType::Caud => "CAUD",
             TokenType::Rlusd => "RLUSD",
             TokenType::Xrp => "XRP",
         }
@@ -240,6 +247,7 @@ impl TokenType {
             TokenType::Pyusd => "PayPal USD",
             TokenType::Usdt => "Tether USD",
             TokenType::Usdg => "Global Dollar",
+            TokenType::Caud => "Cloud AUD",
             TokenType::Rlusd => "Ripple USD",
             TokenType::Xrp => "XRP",
         }
@@ -257,6 +265,8 @@ impl TokenType {
             TokenType::Pyusd => "$",
             TokenType::Usdt => "$",
             TokenType::Usdg => "$",
+            // Australian dollars: not USD-pegged.
+            TokenType::Caud => "AUD",
             TokenType::Rlusd => "$",
             TokenType::Xrp => "XRP",
         }
@@ -274,6 +284,7 @@ impl TokenType {
             TokenType::Pyusd => true,
             TokenType::Usdt => true,
             TokenType::Usdg => true,
+            TokenType::Caud => true,  // AUD-backed
             TokenType::Rlusd => true, // USD-backed stablecoin
             TokenType::Xrp => false,  // Native digital asset, not fiat-backed
         }
@@ -289,6 +300,7 @@ impl TokenType {
             TokenType::Pyusd,
             TokenType::Usdt,
             TokenType::Usdg,
+            TokenType::Caud,
         ]
     }
 
@@ -314,6 +326,9 @@ impl TokenType {
             // so the static domain below is the only reliable source: verified
             // against DOMAIN_SEPARATOR() on Robinhood Chain mainnet and testnet.
             TokenType::Usdg => "Global Dollar",
+            // CAUD has no EIP-3009 and no EIP-712 domain of its own: a Permit2
+            // payment is signed against Permit2's domain, never the token's.
+            TokenType::Caud => "",
             // XRPL tokens do not use EIP-712 (no EVM contract); these are sentinel values.
             TokenType::Rlusd => "",
             TokenType::Xrp => "",
@@ -335,6 +350,7 @@ impl TokenType {
             TokenType::Pyusd => "1",
             TokenType::Usdt => "1",
             TokenType::Usdg => "1",
+            TokenType::Caud => "",
             // XRPL tokens do not use EIP-712.
             TokenType::Rlusd => "",
             TokenType::Xrp => "",
@@ -370,6 +386,7 @@ impl FromStr for TokenType {
             "pyusd" => Ok(TokenType::Pyusd),
             "usdt" => Ok(TokenType::Usdt),
             "usdg" => Ok(TokenType::Usdg),
+            "caud" => Ok(TokenType::Caud),
             "rlusd" => Ok(TokenType::Rlusd),
             "xrp" => Ok(TokenType::Xrp),
             "hbar" => Ok(TokenType::Hbar),
@@ -381,7 +398,9 @@ impl FromStr for TokenType {
 
 /// Error returned when parsing an invalid token type string.
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("Unknown token type: {0}. Supported: usdc, eurc, ausd, pyusd, usdt, usdg, rlusd, xrp")]
+#[error(
+    "Unknown token type: {0}. Supported: usdc, eurc, ausd, pyusd, usdt, usdg, caud, rlusd, xrp"
+)]
 pub struct TokenTypeParseError(pub String);
 
 /// Represents an EVM signature used in EIP-712 typed data.
@@ -558,6 +577,68 @@ pub struct ExactEvmPayload {
     pub authorization: ExactEvmPayloadAuthorization,
 }
 
+/// `payload` of the `exact` scheme on EVM when the asset moves through
+/// Permit2 (x402 Foundation `specs/schemes/exact/scheme_exact_evm.md`,
+/// "AssetTransferMethod: Permit2"): the payer's signature over a Permit2
+/// `PermitWitnessTransferFrom` and the fields it signs.
+///
+/// Settled by `x402ExactPermit2Proxy.settle` ([`crate::permit2::exact`]),
+/// which moves exactly `permitted.amount` of `permitted.token` from `from` to
+/// `witness.to`. Defined by the spec for x402 v2 only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExactEvmPermit2Payload {
+    pub signature: EvmSignature,
+    pub permit2_authorization: ExactPermit2Authorization,
+}
+
+/// The signed fields of a Permit2 `exact` payment. Every number is a uint256
+/// as a decimal string, as the spec writes it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExactPermit2Authorization {
+    /// The payer: the owner whose tokens Permit2 moves and who signed.
+    pub from: EvmAddress,
+    pub permitted: ExactPermit2Permitted,
+    /// Who may spend the permit: the `exact` Permit2 proxy.
+    pub spender: EvmAddress,
+    /// Permit2's unordered nonce: spent once, by any settlement.
+    pub nonce: TokenAmount,
+    /// Unix seconds after which Permit2 refuses the permit.
+    pub deadline: TokenAmount,
+    pub witness: ExactPermit2Witness,
+}
+
+/// The token and the amount the payer lets the proxy move.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExactPermit2Permitted {
+    pub token: EvmAddress,
+    /// In the token's own units (CAUD: 8 decimals).
+    pub amount: TokenAmount,
+}
+
+/// What the proxy enforces beyond Permit2: where the funds go and from when.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExactPermit2Witness {
+    /// The recipient: the proxy pays here and nowhere else.
+    pub to: EvmAddress,
+    /// Unix seconds before which the proxy refuses to settle.
+    pub valid_after: TokenAmount,
+}
+
+/// How an `exact` EVM token is moved, as `/supported` announces it and the
+/// spec's `extra.assetTransferMethod` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetTransferMethod {
+    /// ERC-3009 `transferWithAuthorization`.
+    Eip3009,
+    /// Permit2 `permitWitnessTransferFrom`, through the `exact` Permit2 proxy.
+    Permit2,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExactSolanaPayload {
@@ -725,6 +806,11 @@ pub struct ExactSuiTransactionPayload {
 #[serde(untagged)]
 pub enum ExactPaymentPayload {
     Evm(ExactEvmPayload),
+    /// The `exact` EVM payload whose asset moves through Permit2. It needs a
+    /// `permit2Authorization`, which no other payload has, so it reads no body
+    /// the variants beside it read; right after [`Self::Evm`] so a body that
+    /// carries both keys stays EIP-3009.
+    EvmPermit2(ExactEvmPermit2Payload),
     Solana(ExactSolanaPayload),
     #[cfg(feature = "hedera")]
     #[serde(skip_deserializing)]
@@ -2461,6 +2547,11 @@ pub struct SupportedTokenInfo {
     pub address: MixedAddress,
     /// Decimals of this deployment (for example, Stellar USDC uses 7).
     pub decimals: u8,
+    /// How `exact` moves this token when it is not ERC-3009: `"permit2"` for a
+    /// Permit2-only token (`crate::network::PERMIT2_ONLY_TOKENS`). Absent for
+    /// every other token, whose JSON is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_transfer_method: Option<AssetTransferMethod>,
 }
 
 /// Information about escrow scheme support (x402r PaymentOperator)
@@ -2574,6 +2665,165 @@ mod tests {
     use super::*;
 
     // ============================================================
+    // ExactPaymentPayload: every shape read before Permit2 still reads the same
+    // ============================================================
+
+    fn payload(value: serde_json::Value) -> ExactPaymentPayload {
+        serde_json::from_value(value).expect("the payload parses")
+    }
+
+    fn eip3009() -> serde_json::Value {
+        serde_json::json!({
+            "signature": format!("0x{}", "11".repeat(65)),
+            "authorization": {
+                "from": "0x1111111111111111111111111111111111111111",
+                "to": "0x2222222222222222222222222222222222222222",
+                "value": "1000", "validAfter": "0", "validBefore": "2000000000",
+                "nonce": format!("0x{}", "01".repeat(32))
+            }
+        })
+    }
+
+    fn permit2() -> serde_json::Value {
+        let caud = "0xB1EF313E3119e13f827E14D7c90E03180ac828ed";
+        serde_json::json!({
+            "signature": format!("0x{}", "11".repeat(65)),
+            "permit2Authorization": {
+                "from": "0x1111111111111111111111111111111111111111",
+                "permitted": {"token": caud, "amount": "1500000"},
+                "spender": "0x402085c248EeA27D92E8b30b2C58ed07f9E20001",
+                "nonce": "7", "deadline": "1900000000",
+                "witness": {"to": "0x2222222222222222222222222222222222222222", "validAfter": "0"}
+            }
+        })
+    }
+
+    #[test]
+    fn an_eip3009_payload_still_reads_as_evm() {
+        assert!(matches!(payload(eip3009()), ExactPaymentPayload::Evm(_)));
+    }
+
+    /// A body carrying both keys keeps its EIP-3009 reading: `Evm` is tried
+    /// first, as it was before Permit2 existed.
+    #[test]
+    fn a_payload_with_both_authorizations_stays_eip3009() {
+        let mut both = eip3009();
+        both["permit2Authorization"] = permit2()["permit2Authorization"].clone();
+        assert!(matches!(payload(both), ExactPaymentPayload::Evm(_)));
+    }
+
+    #[test]
+    fn a_permit2_payload_reads_as_evm_permit2() {
+        let ExactPaymentPayload::EvmPermit2(p) = payload(permit2()) else {
+            panic!("not read as Permit2");
+        };
+        let auth = &p.permit2_authorization;
+        assert_eq!(auth.permitted.amount, TokenAmount::from(1_500_000u64));
+        assert_eq!(auth.nonce, TokenAmount::from(7u64));
+        assert_eq!(auth.witness.valid_after, TokenAmount::from(0u64));
+        // What it writes reads back as the same payload (addresses come out
+        // lowercase, as every `EvmAddress` does).
+        let written = serde_json::to_value(&p).unwrap();
+        let ExactPaymentPayload::EvmPermit2(again) = payload(written.clone()) else {
+            panic!("its own JSON is not read as Permit2");
+        };
+        assert_eq!(serde_json::to_value(&again).unwrap(), written);
+        assert_eq!(
+            written["permit2Authorization"]["witness"]["to"],
+            "0x2222222222222222222222222222222222222222"
+        );
+    }
+
+    /// A Permit2 payload missing any signed field is no payload at all.
+    #[test]
+    fn a_permit2_payload_missing_a_signed_field_does_not_read() {
+        for field in [
+            "from",
+            "permitted",
+            "spender",
+            "nonce",
+            "deadline",
+            "witness",
+        ] {
+            let mut body = permit2();
+            body["permit2Authorization"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(
+                serde_json::from_value::<ExactPaymentPayload>(body).is_err(),
+                "read without {field}"
+            );
+        }
+        let mut no_to = permit2();
+        no_to["permit2Authorization"]["witness"]
+            .as_object_mut()
+            .unwrap()
+            .remove("to");
+        assert!(serde_json::from_value::<ExactPaymentPayload>(no_to).is_err());
+        let mut number = permit2();
+        number["permit2Authorization"]["permitted"]["amount"] = serde_json::json!(1500000);
+        assert!(
+            serde_json::from_value::<ExactPaymentPayload>(number).is_err(),
+            "a JSON number"
+        );
+    }
+
+    #[test]
+    fn a_solana_payload_still_reads_as_solana() {
+        let read = payload(serde_json::json!({"transaction": "AQID"}));
+        assert!(matches!(read, ExactPaymentPayload::Solana(_)), "{read:?}");
+    }
+
+    #[test]
+    fn a_near_payload_still_reads_as_near() {
+        let read = payload(serde_json::json!({"signedDelegateAction": "AQID"}));
+        assert!(matches!(read, ExactPaymentPayload::Near(_)), "{read:?}");
+    }
+
+    #[test]
+    fn a_stellar_payload_still_reads_as_stellar() {
+        let read = payload(serde_json::json!({
+            "from": "GA", "to": "GB", "amount": "1", "tokenContract": "CA",
+            "authorizationEntryXdr": "AAAA", "nonce": 1, "signatureExpirationLedger": 2
+        }));
+        assert!(matches!(read, ExactPaymentPayload::Stellar(_)), "{read:?}");
+    }
+
+    #[cfg(feature = "xrpl")]
+    #[test]
+    fn an_xrpl_payload_still_reads_as_xrpl() {
+        let read = payload(serde_json::json!({"signedTxBlob": "12000022"}));
+        assert!(matches!(read, ExactPaymentPayload::Xrpl(_)), "{read:?}");
+    }
+
+    #[cfg(feature = "algorand")]
+    #[test]
+    fn an_algorand_payload_still_reads_as_algorand() {
+        let read = payload(serde_json::json!({"paymentIndex": 1, "paymentGroup": ["AQ", "Ag"]}));
+        assert!(matches!(read, ExactPaymentPayload::Algorand(_)), "{read:?}");
+    }
+
+    #[cfg(feature = "sui")]
+    #[test]
+    fn a_sui_payload_still_reads_as_sui() {
+        let read = payload(serde_json::json!({
+            "transactionBytes": "AQ", "senderSignature": "Ag", "from": "0x1", "to": "0x2",
+            "amount": "1", "coinObjectId": "0x3"
+        }));
+        assert!(matches!(read, ExactPaymentPayload::Sui(_)), "{read:?}");
+    }
+
+    #[test]
+    fn a_settlement_account_payload_still_reads_as_one() {
+        let read = payload(serde_json::json!({"transactionSignature": "5x"}));
+        assert!(
+            matches!(read, ExactPaymentPayload::SolanaSettlementAccount(_)),
+            "{read:?}"
+        );
+    }
+
+    // ============================================================
     // TokenType Tests
     // ============================================================
 
@@ -2607,13 +2857,24 @@ mod tests {
     #[test]
     fn test_token_type_all() {
         let all = TokenType::all();
-        assert_eq!(all.len(), 6);
+        assert_eq!(all.len(), 7);
         assert!(all.contains(&TokenType::Usdc));
         assert!(all.contains(&TokenType::Eurc));
         assert!(all.contains(&TokenType::Ausd));
         assert!(all.contains(&TokenType::Pyusd));
         assert!(all.contains(&TokenType::Usdt));
         assert!(all.contains(&TokenType::Usdg));
+        assert!(all.contains(&TokenType::Caud));
+    }
+
+    /// CAUD: 8 decimals, AUD and not USD, `caud` on the wire.
+    #[test]
+    fn caud_is_an_eight_decimal_aud_token() {
+        assert_eq!(TokenType::Caud.decimals(), 8);
+        assert_eq!(TokenType::Caud.symbol(), "CAUD");
+        assert_eq!(TokenType::Caud.currency_symbol(), "AUD");
+        assert_eq!(serde_json::to_string(&TokenType::Caud).unwrap(), "\"caud\"");
+        assert_eq!("CAUD".parse::<TokenType>().unwrap(), TokenType::Caud);
     }
 
     #[test]
@@ -2714,10 +2975,13 @@ mod tests {
                 alloy::primitives::address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913").into(),
             ),
             decimals: 6,
+            asset_transfer_method: None,
         };
 
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("\"token\":\"usdc\""));
+        // An ERC-3009 token's entry is unchanged: no transfer method key.
+        assert!(!json.contains("assetTransferMethod"), "{json}");
         assert!(json.contains("\"decimals\":6"));
         // Address is checksummed (mixed case)
         assert!(json
@@ -2738,6 +3002,7 @@ mod tests {
                             .into(),
                     ),
                     decimals: 6,
+                    asset_transfer_method: None,
                 },
                 SupportedTokenInfo {
                     token: TokenType::Eurc,
@@ -2746,6 +3011,7 @@ mod tests {
                             .into(),
                     ),
                     decimals: 6,
+                    asset_transfer_method: None,
                 },
             ]),
             escrow: None,

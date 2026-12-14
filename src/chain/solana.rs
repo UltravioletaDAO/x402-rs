@@ -1291,7 +1291,7 @@ impl SolanaProvider {
         let payment_payload = match &payload.payload {
             #[cfg(feature = "hedera")]
             ExactPaymentPayload::Hedera(_) => return Err(FacilitatorLocalError::UnsupportedNetwork(None)),
-            ExactPaymentPayload::Evm(..) => {
+            ExactPaymentPayload::Evm(..) | ExactPaymentPayload::EvmPermit2(..) => {
                 return Err(FacilitatorLocalError::UnsupportedNetwork(None));
             }
             ExactPaymentPayload::Near(..) => {

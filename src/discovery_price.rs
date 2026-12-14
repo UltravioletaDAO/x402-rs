@@ -656,6 +656,7 @@ pub fn token_symbol(t: TokenType) -> &'static str {
         TokenType::Pyusd => "PYUSD",
         TokenType::Usdt => "USDT",
         TokenType::Usdg => "USDG",
+        TokenType::Caud => "CAUD",
         TokenType::Rlusd => "RLUSD",
         TokenType::Xrp => "XRP",
         TokenType::Hbar => "HBAR",

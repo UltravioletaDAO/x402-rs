@@ -36,7 +36,7 @@
       "displayName": "Polygon",
       "icon": "polygon",
       "chainId": 137,
-      "tokens": ["usdc", "ausd"],
+      "tokens": ["usdc", "ausd", "caud"],
       "explorer": "https://polygonscan.com",
       "explorerPaths": {"tx": "/tx/{tx}", "address": "/address/{address}"},
       "facilitatorWallet": "0x103040545AC5031A11E8C03dd11324C7333a13C7"
@@ -508,6 +508,13 @@
       "usdPegged": true,
       "icon": "usdg"
     },
+    "caud": {
+      "name": "CAUD",
+      "fullName": "Cloud AUD",
+      "decimals": 8,
+      "usdPegged": false,
+      "icon": null
+    },
     "xrp": {
       "name": "XRP",
       "fullName": "XRP (native)",
@@ -569,6 +576,9 @@
     "usdg": {
       "robinhood": "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168",
       "robinhood-testnet": "0x7E955252E15c84f5768B83c41a71F9eba181802F"
+    },
+    "caud": {
+      "polygon": "0xB1EF313E3119e13f827E14D7c90E03180ac828ed"
     }
   },
 
@@ -583,6 +593,6 @@
     "algorand_networks": 2,
     "xrpl_networks": 2,
     "hedera_networks": 2,
-    "total_stablecoins": 7
+    "total_stablecoins": 8
   }
 }

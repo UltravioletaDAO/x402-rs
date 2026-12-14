@@ -69,7 +69,8 @@ pub enum OperatorError {
     /// may be mined: never retryable, and the order's nonce stays
     /// spent. It carries the hash when every attempt that may have left was the
     /// same transaction (`BroadcastWitness::the_transaction`), and none when
-    /// the attempts signed different ones.
+    /// the attempts signed different ones. A nonce error never makes the send
+    /// sign it again, so one transaction is the case.
     #[error("the transaction may have been broadcast and no verdict was reached: {0}")]
     BroadcastUncertain(String, Option<(crate::types::TransactionHash, Network)>),
 

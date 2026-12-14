@@ -19002,10 +19002,6 @@ mod settle_idempotency_tests {
             down_after_estimate: bool,
             /// Every `eth_sendRawTransaction` the gateway received, raw.
             raw_sends: Vec<String>,
-            /// The gateway goes down as it answers this many more reads of the
-            /// signer's pending transaction count, the last read before a send
-            /// that allocates its nonce.
-            down_after_pending_counts: Option<usize>,
             /// What `eth_estimateGas` answers instead of an estimate.
             estimate_error: Option<(i64, &'static str)>,
             /// Every request is answered with a permanent redirect to the node
@@ -19080,27 +19076,6 @@ mod settle_idempotency_tests {
                     let estimate = pass_on(&gateway, &request).await;
                     gateway.stop().await;
                     return rpc_answer(estimate);
-                }
-            }
-            if method == "eth_getTransactionCount" && request["params"][1] == "pending" {
-                let down = {
-                    let mut script = gateway.script.lock().unwrap();
-                    match script.down_after_pending_counts {
-                        Some(1) => {
-                            script.down_after_pending_counts = None;
-                            true
-                        }
-                        Some(n) => {
-                            script.down_after_pending_counts = Some(n - 1);
-                            false
-                        }
-                        None => false,
-                    }
-                };
-                if down {
-                    let count = pass_on(&gateway, &request).await;
-                    gateway.stop().await;
-                    return rpc_answer(count);
                 }
             }
             let scripted = if method == "eth_sendRawTransaction" {
@@ -19571,81 +19546,6 @@ mod settle_idempotency_tests {
             assert_eq!(node.sent().len(), 1, "one signed order, one transaction");
         }
 
-        /// The node takes the transaction and a stale answer says `nonce too
-        /// low`; the send's own retry then finds the RPC down, its connection
-        /// refused at the send. That proves only that the retry's transaction
-        /// never left: the first one may be in a pool, so the order stays spent
-        /// and the answer names it.
-        #[tokio::test]
-        async fn a_nonce_error_then_an_outage_at_the_retry_keeps_the_order_spent() {
-            let _armed = arm_settling();
-            let _mode = lifecycle_mode("enforce");
-            let _store = store();
-            let (node, gateway, facilitator) = behind_a_gateway(Network::Base).await;
-            gateway.script_sends([SendAnswer::TakenThenError(
-                -32000,
-                "nonce too low: next nonce 1, tx nonce 0",
-            )]);
-            // The first read is the first attempt's, the second the retry's.
-            gateway.script.lock().unwrap().down_after_pending_counts = Some(2);
-            let signed = release(53, &payer(), B256::repeat_byte(0xfd), in_ten_minutes());
-            let (first, after_first, second, sent) = twice(
-                "nonce-error-then-outage",
-                &facilitator,
-                &node,
-                &signed,
-                true,
-                gateway.start(),
-            )
-            .await;
-            assert!(
-                gateway
-                    .script
-                    .lock()
-                    .unwrap()
-                    .down_after_pending_counts
-                    .is_none(),
-                "the retry read its nonce"
-            );
-            assert_eq!(
-                gateway.sends_received(),
-                (1, 1),
-                "the retry's send never arrived"
-            );
-            assert_eq!(
-                after_first, 1,
-                "the node took the first transaction: {first:?}"
-            );
-            assert_eq!(body(&first)["error"], "broadcast_uncertain", "{first:?}");
-            assert!(body(&first)["transaction"].is_string(), "{first:?}");
-            assert!(replayed(&second), "{second:?}");
-            assert_eq!(sent, 1, "one signed order, one transaction");
-        }
-
-        /// The node takes the transaction and a stale answer says `nonce too
-        /// low`; the send's own retry is then refused for funds (the first one
-        /// holds them). The last refusal proves nothing about the first attempt.
-        #[tokio::test]
-        async fn a_nonce_error_then_a_refusal_keeps_the_order_spent() {
-            let first = left_then_replayed(
-                "nonce-error-then-refusal",
-                &release(2, &payer(), B256::repeat_byte(0xa2), in_ten_minutes()),
-                1,
-                |_, gateway| {
-                    gateway.script_sends([
-                        SendAnswer::TakenThenError(-32000, "nonce too low: next nonce 1, tx nonce 0"),
-                        SendAnswer::Refused(
-                            -32000,
-                            "insufficient funds for gas * price + value: balance 100, queued cost 90, tx cost 20, overshot 10",
-                        ),
-                    ])
-                },
-            )
-            .await;
-            assert_eq!(first.0, StatusCode::BAD_GATEWAY, "{first:?}");
-            assert_eq!(body(&first)["error"], "broadcast_uncertain", "{first:?}");
-        }
-
         /// The node refuses on nonce grounds every time and keeps nothing. A
         /// nonce error cannot prove that (the node may hold the transaction
         /// under that nonce), so the answer does not invite a retry and the
@@ -20087,6 +19987,29 @@ mod settle_idempotency_tests {
             assert_eq!(body(&first)["retryable"], json!(false), "{first:?}");
         }
 
+        /// The node takes the transaction and answers `nonce too low`, as a
+        /// node does once it holds it (or a second node behind the same
+        /// balancer does): the send signs no second release under the next
+        /// nonce, which would move the amount twice. One transaction, named.
+        #[tokio::test]
+        async fn a_nonce_error_from_the_node_that_took_a_release_signs_no_second_one() {
+            let (first, gateway) = left_then_replayed_through(
+                "nonce-error-after-taken",
+                &release(80, &payer(), B256::repeat_byte(0x81), in_ten_minutes()),
+                1,
+                |_, gateway| {
+                    gateway.script_sends([SendAnswer::TakenThenError(
+                        -32000,
+                        "nonce too low: next nonce 1, tx nonce 0",
+                    )])
+                },
+            )
+            .await;
+            assert_eq!(body(&first)["error"], "broadcast_uncertain", "{first:?}");
+            assert!(body(&first)["transaction"].is_string(), "{first:?}");
+            assert_eq!(gateway.sends_received(), (1, 1), "no second send");
+        }
+
         /// The node takes the transaction and the gateway answers HTTP 502.
         #[tokio::test]
         async fn a_502_after_the_send_keeps_the_order_spent() {
@@ -20308,12 +20231,12 @@ mod settle_idempotency_tests {
             );
         }
 
-        /// Two different transactions may have left (a nonce error, then the
-        /// retry signed another): no one hash stands for them, so none is named.
+        /// A node that refuses on nonce grounds every time: the send signs one
+        /// transaction only, and the answer names it.
         #[tokio::test]
-        async fn broadcast_uncertain_names_no_hash_for_two_transactions() {
+        async fn nonce_errors_sign_no_second_lifecycle_transaction() {
             let (first, gateway) = left_then_replayed_through(
-                "two-transactions",
+                "nonce-errors-one-transaction",
                 &release(28, &payer(), B256::repeat_byte(0xe8), in_ten_minutes()),
                 0,
                 |_, gateway| {
@@ -20328,12 +20251,8 @@ mod settle_idempotency_tests {
             )
             .await;
             assert_eq!(body(&first)["error"], "broadcast_uncertain", "{first:?}");
-            let (sends, distinct) = gateway.sends_received();
-            assert!(
-                sends > 1 && distinct > 1,
-                "{sends} sends, {distinct} transactions"
-            );
-            assert!(body(&first).get("transaction").is_none(), "{first:?}");
+            assert_eq!(gateway.sends_received(), (1, 1), "no second send");
+            assert!(body(&first)["transaction"].is_string(), "{first:?}");
         }
 
         /// The node takes the transaction and an RPC proxy in front of it

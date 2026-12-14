@@ -891,8 +891,10 @@ impl BroadcastWitness {
 
     /// The one transaction the send may have let out, when every attempt that
     /// counts carried the same bytes: the hash to look up. `None` when none
-    /// counts, and when attempts signed different transactions (a retry after
-    /// a nonce error), since naming one of them would leave the others unread.
+    /// counts, and when attempts signed different transactions, since naming
+    /// one of them would leave the others unread. A send with a witness is
+    /// never signed again after a nonce error once an attempt counts, so today
+    /// that second case is a guard, not a path.
     pub fn the_transaction(&self) -> Option<(alloy::primitives::TxHash, Network)> {
         let reached = self.reached();
         let first = *reached.first()?;
@@ -1733,6 +1735,25 @@ impl EvmProvider {
                             error = %crate::redact::scrub_urls(&error_str),
                             "Nonce error under a receipt admission, not retrying: \
                              the admission holds one prepared transaction"
+                        );
+                        return Err(FacilitatorLocalError::ContractCall(error_str));
+                    }
+
+                    // A send that reports what it let out (`witness`) is an
+                    // escrow `release` or `refundInEscrow`: a call the chain
+                    // can carry out twice, a partial release moving its amount
+                    // again. Once an attempt of it may be in a node's hands, a
+                    // nonce error can come from that very node holding it, so
+                    // it is never signed again under another nonce: the caller
+                    // gets the one transaction to look up.
+                    if is_nonce_error(&error_str)
+                        && witness.as_ref().is_some_and(|w| !w.nothing_left())
+                    {
+                        tracing::warn!(
+                            %from_address,
+                            network = %self.chain.network,
+                            error = %crate::redact::scrub_urls(&error_str),
+                            "Nonce error on a send that may have left; not signing it again"
                         );
                         return Err(FacilitatorLocalError::ContractCall(error_str));
                     }
@@ -4008,6 +4029,23 @@ impl PendingNonceManager {
 mod tests {
     use super::*;
     use alloy::primitives::address;
+
+    /// One transaction counted, or the same one counted twice, is named; two
+    /// different ones are not, and nothing counted names nothing.
+    #[test]
+    fn a_witness_names_only_a_single_transaction() {
+        let one = alloy::primitives::TxHash::repeat_byte(0x01);
+        let other = alloy::primitives::TxHash::repeat_byte(0x02);
+        let witness = BroadcastWitness::default();
+        assert_eq!(witness.the_transaction(), None);
+        witness.handing_over(one, Network::Base);
+        witness.handing_over(one, Network::Base);
+        assert_eq!(witness.the_transaction(), Some((one, Network::Base)));
+        witness.handing_over(other, Network::Base);
+        assert_eq!(witness.the_transaction(), None);
+        witness.proved_unsent();
+        assert_eq!(witness.the_transaction(), Some((one, Network::Base)));
+    }
 
     // ---------------------------------------------------------------
     // Estimate before nonce: `send_call_estimated`.

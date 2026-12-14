@@ -130,6 +130,15 @@ run "every_secret_of_production_comes_from_its_ssm_copy" {
     error_message = "The task definition's secrets must be exactly the 46 names production injects, each on the /facilitator/ parameter copied from the secret field it read before decision 266 (RPC_URL_ROBINHOOD: the robinhood field of facilitator-rpc-mainnet)."
   }
 
+  # The secrets read above are all of them: the facilitator container carries exactly the keys of
+  # tests/fixtures/production-facilitator-container.json, spelled exactly. The AWS provider matches
+  # a container definition's keys by Unicode case folding, so a "secrets" spelled with a long s
+  # (U+017F) would be read as secrets by the provider, and by nothing above.
+  assert {
+    condition     = toset(keys(jsondecode(aws_ecs_task_definition.facilitator.container_definitions)[0])) == toset(jsondecode(file("${path.module}/../../../tests/fixtures/production-facilitator-container.json")).keys)
+    error_message = "The facilitator container must carry exactly the keys of tests/fixtures/production-facilitator-container.json, each spelled exactly: a key spelled another way can hand the task a secret these assertions never read."
+  }
+
   # A name the `for` above would collapse: two entries for one variable.
   assert {
     condition     = length(jsondecode(aws_ecs_task_definition.facilitator.container_definitions)[0].secrets) == 46

@@ -694,9 +694,18 @@ signers in `extra.lifecycleSigners` (operator -> signer, `{}` when none, lowerca
 escrow entry of the network) with `extra.lifecycleSignersVersion: 1`, and both fields are absent from every other
 entry (the NEAR `escrow` one included). Without `lifecycleSignersVersion`, or with a version other than `1`, there
 is no declared signer. Whether the order is required is governed by `ESCROW_LIFECYCLE_AUTH` (`off` | `log` |
-`enforce`); `GET /settle` publishes the effective mode. Under `enforce` a missing or invalid order
-is 403 with a bounded `errorReason` (`missing`, `bad_signature`, `expired`, `deadline_too_far`,
-`replayed`, `unauthorized_role`); `owner_unverifiable` is 502 and retryable.
+`enforce`) and, per operator, by the operator table: an operator the table enforces requires it even under `log`
+(`off` turns every check off). `GET /settle` publishes the global mode as `escrowLifecycleAuth` and the enforced
+operators per network as `escrowLifecycleEnforced`; every x402r `escrow` entry of `/supported` says whether its
+operator requires the order now in `extra.lifecycleEnforced` (boolean) with `extra.lifecycleEnforcedVersion: 1`.
+Under enforcement a missing or invalid order is 403 with a bounded `errorReason` (`missing`, `bad_signature`,
+`expired`, `deadline_too_far`, `replayed`, `unauthorized_role`); `owner_unverifiable` is 502 and retryable,
+and its nonce is not spent. Neither is the nonce of an order whose send never left the facilitator (nothing was
+signed, or the connection was refused): the same request can be retried. Once a request of the send has left, a
+failed `release` or `refundInEscrow` is 502 with `error: broadcast_uncertain` and `retryable: false` whatever the
+answer, a node's refusal included (behind a load balancer another node may hold the transaction), plus
+`transaction` and `paymentId` when one transaction may have left, and its nonce stays spent: check the chain before
+anything else, and sign a new order to try again.
 
 **Escrow release/refund payload**:
 ```json
@@ -810,11 +819,11 @@ The set is closed:
 | `error` | Status | `Retry-After` | Body | What it means for a seller |
 |---|---|---|---|---|
 | `settlement_unconfirmed` | 502 | **none** | `retryable: false`, `transaction`, `paymentId` | Sent, no verdict. **Do not ask for a new signature**: look the transaction up. |
-| `broadcast_uncertain` | 502 | **none** | `retryable: false` | The transaction may have been handed to the network and no hash can be named (the send was refused on nonce grounds after the signer's count moved). **Do not ask for a new signature**: check the payer's transfer on chain first. |
+| `broadcast_uncertain` | 502 | **none** | `retryable: false`, and `transaction` + `paymentId` when one transaction may have left | The transaction may have been handed to the network: the send was refused on nonce grounds after the signer's count moved (no hash can be named), or, for an escrow `release` or `refundInEscrow`, the node refused a request of the send that had left the facilitator (behind a load balancer another node may hold the transaction). **Do not ask for a new signature**: check the payer's transfer on chain first. |
 | `receipt_pending` | 502 | **none** | `retryable: false` | Broadcast succeeded, the receipt has not arrived. **Do not ask for a new signature.** |
 | `contract_call_failed` | 400 | — | — | The chain executed the call and rejected it, or the failure could not be classified. Fix the request. |
-| `facilitator_signer_unfunded` | **503** | ~300s | — | **The facilitator's own signer cannot cover gas on this network.** Nothing about the request is wrong. Until 2026-09-10 this was reported as `upstream_rpc_unavailable` with `Retry-After: 30`, because the node returns it under JSON-RPC code `-32000` like a genuine outage. A retry cannot help before an operator restores the signer's usable margin, so the hint is minutes and jittered. |
-| `upstream_nonce_or_mempool` | 502 | 30s | — | The node refused on nonce or mempool grounds and never queued the transaction. Safe to resend the same request. |
+| `facilitator_signer_unfunded` | **503** | ~300s | — | **The facilitator's own signer cannot cover gas on this network.** Nothing about the request is wrong. Until 2026-09-10 this was reported as `upstream_rpc_unavailable` with `Retry-After: 30`, because the node returns it under JSON-RPC code `-32000` like a genuine outage. A retry cannot help before an operator restores the signer's usable margin, so the hint is minutes and jittered. Not an escrow `release` or `refundInEscrow`: refused for gas once a request of its send has left, it answers `broadcast_uncertain`. |
+| `upstream_nonce_or_mempool` | 502 | 30s | — | The node refused on nonce or mempool grounds and never queued the transaction. Safe to resend the same request. Not an escrow `release` or `refundInEscrow`, which answers `broadcast_uncertain`. |
 | `upstream_rate_limited` | 503 | 60s | — | The facilitator is being rate limited by this network's RPC provider. |
 | `upstream_rpc_unavailable` | 502 | 30s | — | The node could not answer before anything was sent. Unchanged. |
 | `writer_lease_unavailable` | 503 | 5s | — | This facilitator task was not authorised to sign for the shared EVM signer at the moment it asked. Nothing about the request is wrong; another task can serve it within a lease interval. |

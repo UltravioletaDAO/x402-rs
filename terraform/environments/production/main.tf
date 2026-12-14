@@ -632,8 +632,9 @@ resource "aws_lb_target_group" "main" {
 # The post-quantum variant of the policy it replaces: the same TLS 1.3 and
 # 1.2 ciphers, plus the hybrid ML-KEM key exchange for a TLS 1.3 client that
 # offers it. A client that does not offer it negotiates exactly as before.
-# The deploy job never applies this resource: a change here is applied on its
-# own, with a plan targeted at it (-target=aws_lb_listener.https).
+# The deploy job applies this resource with the service: aws_ecs_service.facilitator
+# depends on it, and a targeted apply takes in what its targets depend on. A
+# deploy from main therefore sets the policy written here.
 resource "aws_lb_listener" "https" {
   load_balancer_arn = aws_lb.main.arn
   port              = "443"

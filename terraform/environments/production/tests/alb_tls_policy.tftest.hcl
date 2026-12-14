@@ -5,8 +5,8 @@
 # No credentials and no state: in terraform/environments/production,
 #   terraform init -backend=false && terraform test
 # (CI: job "Build & test", step "Terraform NAT guards", which runs every file in tests/).
-# The deploy job never applies the listener: a change of this policy is applied on its own, with a
-# plan targeted at aws_lb_listener.https.
+# The deploy job applies the listener with the service (aws_ecs_service.facilitator depends on it),
+# so a deploy from main sets the policy this file holds.
 
 mock_provider "aws" {
   # As in near_escrow.tftest.hcl: the task definition validates its role ARNs, and a mock makes

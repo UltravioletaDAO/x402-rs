@@ -17,8 +17,8 @@
   post-quantum variant of `ELBSecurityPolicy-TLS13-1-2-2021-06`: the same
   TLS 1.3 and 1.2 ciphers, plus the hybrid `X25519MLKEM768` key exchange for
   a TLS 1.3 client that offers it. A client that does not offer it negotiates
-  as before. The deploy job does not apply the listener: it is applied on its
-  own, with a plan targeted at `aws_lb_listener.https`.
+  as before. The deploy applies it: the ECS service depends on the listener,
+  so the deploy's targeted apply takes the listener in with it.
   `tests/alb_tls_policy.tftest.hcl` holds the policy.
 
 ## [2.61.0] - 2026-12-14

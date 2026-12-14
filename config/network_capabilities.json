@@ -482,9 +482,9 @@
     "erc8004": {
       "description": "ERC-8004 identity and reputation (register, feedback, reads).",
       "decided_by": "erc8004::supported_networks",
-      "count": 25,
+      "count": 24,
       "mainnets": 14,
-      "testnets": 11,
+      "testnets": 10,
       "families": [
         "evm",
         "svm"
@@ -503,7 +503,6 @@
         "skale-base",
         "arc",
         "robinhood",
-        "ethereum-sepolia",
         "base-sepolia",
         "polygon-amoy",
         "arbitrum-sepolia",
@@ -530,7 +529,6 @@
         "SKALE Base",
         "Arc",
         "Robinhood Chain",
-        "Ethereum Sepolia",
         "Base Sepolia",
         "Polygon Amoy",
         "Arbitrum Sepolia",
@@ -560,7 +558,6 @@
         "solana"
       ],
       "testnet_networks": [
-        "ethereum-sepolia",
         "base-sepolia",
         "polygon-amoy",
         "arbitrum-sepolia",
@@ -572,12 +569,7 @@
         "robinhood-testnet",
         "solana-devnet"
       ],
-      "unserved": [
-        {
-          "id": "ethereum-sepolia",
-          "reason": "listed by erc8004::supported_networks, but production configures no RPC_URL_ETHEREUM_SEPOLIA: configure it, or drop Sepolia from the ERC-8004 list"
-        }
-      ]
+      "unserved": []
     },
     "erc8004_canonical": {
       "description": "ERC-8004 mainnets on the erc-8004 reference deployment: the same identity, reputation and validation addresses.",
@@ -899,17 +891,6 @@
         "erc8004",
         "erc8004_canonical",
         "erc8004_relay"
-      ]
-    },
-    {
-      "id": "ethereum-sepolia",
-      "caip2": "eip155:11155111",
-      "family": "evm",
-      "testnet": true,
-      "displayName": "Ethereum Sepolia",
-      "rpcEnv": "RPC_URL_ETHEREUM_SEPOLIA",
-      "capabilities": [
-        "erc8004"
       ]
     },
     {

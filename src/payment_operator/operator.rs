@@ -1037,14 +1037,7 @@ async fn execute_release(
         let encoded_args = (payment_info_abi, amount).abi_encode_params();
         let mut calldata = vec![0xec, 0xf3, 0x9b, 0x0a]; // old release selector
         calldata.extend_from_slice(&encoded_args);
-        let meta_tx = MetaTransaction {
-            witness: Some(witness.clone()),
-            authorization_list: None,
-            gas_kind: crate::chain::gas_ceiling::GasKind::PaymentOperator,
-            to: target,
-            calldata: Bytes::from(calldata),
-            confirmations: 1,
-        };
+        let meta_tx = operator_meta_tx(target, calldata, Some(witness))?;
         let receipt = provider
             .send_transaction_from(provider.pinned_signer(), meta_tx)
             .await
@@ -1134,14 +1127,7 @@ async fn execute_refund_in_escrow(
         let encoded_args = (payment_info_abi, amount).abi_encode_params();
         let mut calldata = vec![0xe2, 0xb8, 0x99, 0x6f]; // old refundInEscrow selector
         calldata.extend_from_slice(&encoded_args);
-        let meta_tx = MetaTransaction {
-            witness: Some(witness.clone()),
-            authorization_list: None,
-            gas_kind: crate::chain::gas_ceiling::GasKind::PaymentOperator,
-            to: target,
-            calldata: Bytes::from(calldata),
-            confirmations: 1,
-        };
+        let meta_tx = operator_meta_tx(target, calldata, Some(witness))?;
         let receipt = provider
             .send_transaction_from(provider.pinned_signer(), meta_tx)
             .await
@@ -1611,6 +1597,45 @@ fn canonical_v1_mismatch(network: Network, extra: &EscrowExtra) -> OperatorError
     ))
 }
 
+/// The operator calls this facilitator sends without a [`BroadcastWitness`]:
+/// `authorize` alone (every operator generation shares its selector). Its
+/// transfer is an ERC-3009 authorization the token refuses to carry out
+/// twice, so the send may sign it again after a nonce error.
+const SENT_WITHOUT_A_WITNESS: [[u8; 4]; 1] = [OperatorContract::authorizeCall::SELECTOR];
+
+/// The one place an operator transaction is built.
+///
+/// Every operator call but `authorize` moves escrowed funds (`release`,
+/// `capture`, `refundInEscrow`, `void`, `refund`, `refundPostEscrow`, and
+/// whatever an operator adds), and the chain carries such a call out again if
+/// it is sent again. Its send must carry a witness: with one, a nonce error
+/// once the bytes may have left is never signed again under another nonce. A
+/// call without one is refused here, before anything is signed, so a new
+/// call that forgets it fails instead of going out retryable.
+fn operator_meta_tx(
+    target: Address,
+    calldata: Vec<u8>,
+    witness: Option<&BroadcastWitness>,
+) -> Result<MetaTransaction, OperatorError> {
+    let selector: [u8; 4] = calldata
+        .get(..4)
+        .and_then(|s| s.try_into().ok())
+        .unwrap_or_default();
+    if witness.is_none() && !SENT_WITHOUT_A_WITNESS.contains(&selector) {
+        return Err(OperatorError::WitnessRequired {
+            selector: format!("0x{}", hex::encode(selector)),
+        });
+    }
+    Ok(MetaTransaction {
+        witness: witness.cloned(),
+        authorization_list: None,
+        gas_kind: crate::chain::gas_ceiling::GasKind::PaymentOperator,
+        to: target,
+        calldata: Bytes::from(calldata),
+        confirmations: 1,
+    })
+}
+
 /// Send a transaction to the PaymentOperator contract.
 ///
 /// `from` selects the sender: `Some(addr)` pins it, `None` takes the
@@ -1632,14 +1657,7 @@ async fn send_operator_tx(
         .map(|s| format!("0x{}", hex::encode(s)))
         .unwrap_or_else(|| "0x".to_string());
 
-    let meta_tx = MetaTransaction {
-        witness: witness.cloned(),
-        authorization_list: None,
-        gas_kind: crate::chain::gas_ceiling::GasKind::PaymentOperator,
-        to: target,
-        calldata: Bytes::from(calldata),
-        confirmations: 1,
-    };
+    let meta_tx = operator_meta_tx(target, calldata, witness)?;
 
     let outcome = match from {
         Some(sender) => provider.send_transaction_from(sender, meta_tx).await,
@@ -1813,6 +1831,84 @@ mod arc_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only `authorize` is built without a witness. Every other operator call
+    /// moves escrowed funds: without a witness it is refused before anything
+    /// is signed, on every generation's selector, the hand-encoded legacy
+    /// ones and an unknown one included. With a witness each is built and
+    /// carries it.
+    #[test]
+    fn only_authorize_is_built_without_a_witness() {
+        let target = Address::repeat_byte(0x11);
+        let witness = BroadcastWitness::default();
+        let moving: [[u8; 4]; 11] = [
+            OperatorContract::releaseCall::SELECTOR,
+            OperatorContract::refundInEscrowCall::SELECTOR,
+            OperatorContract::refundPostEscrowCall::SELECTOR,
+            OperatorContract::chargeCall::SELECTOR,
+            OperatorContract::distributeFeesCall::SELECTOR,
+            OperatorV3Contract::captureCall::SELECTOR,
+            OperatorV3Contract::voidCall::SELECTOR,
+            OperatorV3Contract::refundCall::SELECTOR,
+            // The legacy release and refundInEscrow, encoded by hand.
+            [0xec, 0xf3, 0x9b, 0x0a],
+            [0xe2, 0xb8, 0x99, 0x6f],
+            [0xde, 0xad, 0xbe, 0xef],
+        ];
+        for selector in moving {
+            let mut calldata = selector.to_vec();
+            calldata.extend_from_slice(&[0u8; 32]);
+            assert!(
+                matches!(
+                    operator_meta_tx(target, calldata.clone(), None),
+                    Err(OperatorError::WitnessRequired { .. })
+                ),
+                "0x{} went out without a witness",
+                hex::encode(selector)
+            );
+            let built = operator_meta_tx(target, calldata, Some(&witness)).unwrap();
+            assert!(built.witness.is_some(), "0x{}", hex::encode(selector));
+        }
+        let authorize = operator_meta_tx(
+            target,
+            OperatorContract::authorizeCall::SELECTOR.to_vec(),
+            None,
+        )
+        .unwrap();
+        assert!(authorize.witness.is_none());
+        assert_eq!(
+            OperatorV3Contract::authorizeCall::SELECTOR,
+            OperatorContract::authorizeCall::SELECTOR
+        );
+    }
+
+    /// Every operator transaction is built by [`operator_meta_tx`]: the
+    /// module's code, its tests aside, holds a single `MetaTransaction`
+    /// literal, inside that function. A call that builds its own would skip
+    /// the witness rule.
+    #[test]
+    fn every_operator_transaction_is_built_by_operator_meta_tx() {
+        let source = include_str!("operator.rs").replace("\r\n", "\n");
+        let code = source
+            .split("mod snapshot_tests;")
+            .next()
+            .expect("the module declares its snapshot tests");
+        assert_eq!(
+            code.matches("MetaTransaction {").count(),
+            1,
+            "an operator transaction built outside operator_meta_tx"
+        );
+        let start = code
+            .find("fn operator_meta_tx(")
+            .expect("operator_meta_tx exists");
+        let literal = code.find("MetaTransaction {").unwrap();
+        assert!(literal > start, "the literal precedes operator_meta_tx");
+        let between = &code[start..literal];
+        assert!(
+            !between.contains("\nfn ") && !between.contains("\nasync fn "),
+            "the literal is not inside operator_meta_tx"
+        );
+    }
 
     #[test]
     fn test_parse_escrow_request_authorize_default() {

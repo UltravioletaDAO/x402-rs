@@ -74,6 +74,14 @@ pub enum OperatorError {
     #[error("the transaction may have been broadcast and no verdict was reached: {0}")]
     BroadcastUncertain(String, Option<(crate::types::TransactionHash, Network)>),
 
+    /// An operator transaction that is not an `authorize` was about to be
+    /// built without a [`BroadcastWitness`](crate::chain::evm::BroadcastWitness).
+    /// Refused before anything is signed: a send without a witness is signed
+    /// again under the next nonce after a nonce error, and every operator call
+    /// but `authorize` moves escrowed funds the chain would move twice.
+    #[error("operator call {selector} needs a broadcast witness; nothing was sent")]
+    WitnessRequired { selector: String },
+
     #[error("JSON parsing error: {0}")]
     Json(#[from] serde_json::Error),
 

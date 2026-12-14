@@ -18979,6 +18979,9 @@ mod settle_idempotency_tests {
             /// The node behind takes the transaction and the gateway never
             /// answers: the caller's request times out.
             TakenThenSilent,
+            /// The node behind takes the transaction; the caller reads a
+            /// JSON-RPC answer whose `result` is `null`.
+            TakenThenNullResult,
         }
 
         /// What a load balancer answers when its connection to the node broke.
@@ -19144,6 +19147,10 @@ mod settle_idempotency_tests {
                     let _ = pass_on(&gateway, &request).await;
                     tokio::time::sleep(Duration::from_secs(600)).await;
                     rpc_answer(json!({}))
+                }
+                Some(SendAnswer::TakenThenNullResult) => {
+                    let _ = pass_on(&gateway, &request).await;
+                    rpc_answer(json!({"jsonrpc": "2.0", "id": id, "result": null}))
                 }
                 None => rpc_answer(pass_on(&gateway, &request).await),
             }
@@ -20127,6 +20134,21 @@ mod settle_idempotency_tests {
                 &release(65, &payer(), B256::repeat_byte(0x66), in_ten_minutes()),
                 1,
                 |_, gateway| gateway.script_sends([SendAnswer::TakenThenSilent]),
+            )
+            .await;
+            assert_eq!(body(&first)["retryable"], json!(false), "{first:?}");
+        }
+
+        /// The node takes the transaction and the answer's `result` is
+        /// `null`: no hash, and no proof that nothing left. The order stays
+        /// spent.
+        #[tokio::test]
+        async fn a_null_result_after_the_send_keeps_the_order_spent() {
+            let first = left_then_replayed(
+                "null-result-after-send",
+                &release(82, &payer(), B256::repeat_byte(0x83), in_ten_minutes()),
+                1,
+                |_, gateway| gateway.script_sends([SendAnswer::TakenThenNullResult]),
             )
             .await;
             assert_eq!(body(&first)["retryable"], json!(false), "{first:?}");

@@ -48,6 +48,20 @@
   operator's log line still reads the node's answer: a signer short of gas
   logs `FACILITATOR SIGNER CANNOT PAY FOR GAS` with its usable margin, as
   before.
+- **A `release` or `refundInEscrow` is never signed again after a nonce
+  error.** Once a request of its send may have left, a nonce error answers
+  `502 broadcast_uncertain` naming the single transaction, instead of the
+  send signing the call again under the next nonce. Every other write keeps
+  its nonce retry: what it sends again is an authorization the token refuses
+  to carry out twice. The cost: when the nonce error only meant that the
+  signer's own count was behind, the call fails once instead of going
+  through; the caller reads the chain and signs a new order.
+- **Every PaymentOperator transaction is built in one place**
+  (`operator_meta_tx`), which refuses to build any call but `authorize`
+  without the send's witness: a call that moves escrowed funds and forgets it
+  fails before anything is signed. A JSON-RPC answer whose `result` is `null`
+  after the node took the transaction keeps the order spent, like any other
+  answer that proves nothing.
 - `/accepts` never copies `lifecycleEnforced` or `lifecycleEnforcedVersion`
   into a merchant's requirement: like the declared signers, they are read
   from `/supported` only.

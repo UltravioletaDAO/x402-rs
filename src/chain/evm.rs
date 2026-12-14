@@ -713,6 +713,18 @@ impl EvmProvider {
             .user_agent("uvd-x402-facilitator")
             .timeout(crate::chain::rpc_http_timeout())
             .connect_timeout(crate::chain::rpc_http_connect_timeout())
+            // A redirect is the answer to a request that already left: the node
+            // behind the hop that answered it may hold the transaction, and a
+            // refused connection at the next hop proves only that the next
+            // request never left. Inside a send ([`SendAttempts`]) each hop is
+            // marked as a request that left, never as one that may have
+            // delivered the bytes, so a node's refusal after it still gives the
+            // signer's nonce back. Followed as reqwest's default policy follows
+            // it: an RPC that redirects every request still settles.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let _ = SEND_ATTEMPTS.try_with(|attempts| attempts.mark(true, false));
+                reqwest::redirect::Policy::default().redirect(attempt)
+            }))
             .build()
             .map_err(|e| format!("Failed to build HTTP client for {network}: {e}"))?;
         let parsed_rpc_url: url::Url = rpc_url
@@ -906,19 +918,25 @@ impl BroadcastWitness {
 }
 
 /// What the transport's attempts inside one `eth_sendRawTransaction` call let
-/// out: two marks per attempt, in order.
+/// out: two marks per attempt, in order, and two more for each redirect an
+/// attempt followed, before that attempt's own.
 ///
 /// `RetryBackoffLayer` sends the same request again, up to
 /// `MAX_RATE_LIMIT_RETRIES` more times inside one call, after an HTTP 429 or
 /// 503, or a JSON-RPC error it reads as passing (a rate limit, `-32055`,
-/// `header not found`), and the caller reads only the last attempt's error. Any of those but a rate limit can come from a gateway
-/// whose node already took the transaction: an RPC proxy answers 503 with a
-/// JSON-RPC error of its own when the node it asked took the bytes and its
-/// answer was lost. A later attempt that is refused (a refused connection,
-/// `txpool is full`, a nonce error) proves nothing about the earlier one.
+/// `header not found`), and the caller reads only the last attempt's error.
+/// Any of those but a rate limit can come from a gateway whose node already
+/// took the transaction: an RPC proxy answers 503 with a JSON-RPC error of its
+/// own when the node it asked took the bytes and its answer was lost. A later
+/// attempt that is refused (a refused connection, `txpool is full`, a nonce
+/// error) proves nothing about the earlier one.
 /// [`SendAttemptsLayer`] marks every attempt below the retry layer: whether its
 /// request left this process ([`send_proved_unsent`]) and whether it may have
-/// delivered the bytes ([`resent_attempt_may_have_delivered`]).
+/// delivered the bytes ([`resent_attempt_may_have_delivered`]). The RPC's HTTP
+/// client marks every redirect it follows inside the call as a request that
+/// left, never as one that may have delivered: the order it carried stays
+/// spent whatever the next hop answers, and a node's refusal after it still
+/// gives the signer's nonce back.
 /// [`EvmProvider::send_transaction_from`] reads the attempts before the last
 /// from these marks, and the last one from its error, judged on its own.
 /// Re-sending the same bytes stays: it cannot sign anything new.
@@ -957,7 +975,7 @@ impl SendAttempts {
     }
 
     /// The request of an attempt before the one whose answer the caller reads
-    /// left this process.
+    /// left this process, or a request of that one did before a redirect.
     fn left_before_the_last(&self) -> bool {
         let marks = self.marks();
         marks

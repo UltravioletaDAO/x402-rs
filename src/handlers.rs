@@ -5891,7 +5891,16 @@ where
                         .as_deref()
                         .map(canonical_network_name)
                         .unwrap_or_else(|| "unknown".to_string());
-                    log_chain_failure(failure, Some(&network_label), &debug);
+                    // The operator's line says what the node answered, also
+                    // when the caller's answer is `broadcast_uncertain`: a
+                    // signer out of gas still leaves its line with the usable
+                    // margin. Only the answer follows the broadcast rule.
+                    let cause = if uncertain {
+                        crate::chain::failure::ChainFailure::classify(&debug)
+                    } else {
+                        failure
+                    };
+                    log_chain_failure(cause, Some(&network_label), &debug);
                     let typed = match &e {
                         crate::payment_operator::OperatorError::SettlementUnconfirmed(
                             tx,
@@ -18963,6 +18972,13 @@ mod settle_idempotency_tests {
             Status(u16, &'static str),
             /// The same, and the gateway goes down right after.
             StatusThenDown(u16, &'static str),
+            /// The node behind takes the transaction; the caller reads a
+            /// redirect with this status to an address where nothing listens,
+            /// so the HTTP client follows it into a refused connection.
+            TakenThenRedirect(u16),
+            /// The node behind takes the transaction and the gateway never
+            /// answers: the caller's request times out.
+            TakenThenSilent,
         }
 
         /// What a load balancer answers when its connection to the node broke.
@@ -18990,6 +19006,11 @@ mod settle_idempotency_tests {
             /// signer's pending transaction count, the last read before a send
             /// that allocates its nonce.
             down_after_pending_counts: Option<usize>,
+            /// What `eth_estimateGas` answers instead of an estimate.
+            estimate_error: Option<(i64, &'static str)>,
+            /// Every request is answered with a permanent redirect to the node
+            /// behind, as by an RPC that moved.
+            redirect_all: bool,
         }
 
         /// An RPC gateway in front of a `MockNode`: it can be down (the
@@ -19025,6 +19046,13 @@ mod settle_idempotency_tests {
             State(gateway): State<Gateway>,
             Json(request): Json<Value>,
         ) -> Response {
+            if gateway.script.lock().unwrap().redirect_all {
+                return (
+                    StatusCode::PERMANENT_REDIRECT,
+                    [(header::LOCATION, gateway.node.clone())],
+                )
+                    .into_response();
+            }
             let method = request
                 .get("method")
                 .and_then(Value::as_str)
@@ -19032,12 +19060,21 @@ mod settle_idempotency_tests {
                 .to_string();
             let id = request.get("id").cloned().unwrap_or(json!(1));
             if method == "eth_estimateGas" {
-                let (delay, down) = {
+                let (delay, down, refused) = {
                     let script = gateway.script.lock().unwrap();
-                    (script.estimate_delay, script.down_after_estimate)
+                    (
+                        script.estimate_delay,
+                        script.down_after_estimate,
+                        script.estimate_error,
+                    )
                 };
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
+                }
+                if let Some((code, message)) = refused {
+                    return rpc_answer(
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
+                    );
                 }
                 if down {
                     let estimate = pass_on(&gateway, &request).await;
@@ -19117,6 +19154,22 @@ mod settle_idempotency_tests {
                     gateway.stop_soon();
                     status(code, text)
                 }
+                Some(SendAnswer::TakenThenRedirect(code)) => {
+                    let _ = pass_on(&gateway, &request).await;
+                    (
+                        StatusCode::from_u16(code).unwrap(),
+                        [
+                            (header::LOCATION, format!("http://{}/", unused_address())),
+                            (header::CONNECTION, "close".to_string()),
+                        ],
+                    )
+                        .into_response()
+                }
+                Some(SendAnswer::TakenThenSilent) => {
+                    let _ = pass_on(&gateway, &request).await;
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                    rpc_answer(json!({}))
+                }
                 None => rpc_answer(pass_on(&gateway, &request).await),
             }
         }
@@ -19180,29 +19233,56 @@ mod settle_idempotency_tests {
             }
         }
 
+        /// A local address nothing listens on: a connection to it is refused.
+        fn unused_address() -> std::net::SocketAddr {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap()
+        }
+
+        /// A started gateway in front of `node`, on an address of its own.
+        async fn gateway_to(node: String) -> Gateway {
+            let gateway = Gateway {
+                script: Default::default(),
+                node,
+                client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                addr: unused_address(),
+                task: Default::default(),
+            };
+            gateway.start().await;
+            gateway
+        }
+
+        /// A facilitator that reaches `node` only through `addr`.
+        async fn facilitator_via(
+            network: Network,
+            node: &MockNode,
+            addr: std::net::SocketAddr,
+        ) -> OnNode {
+            let mut via = node.clone();
+            via.url = format!("http://{addr}/");
+            let provider = test_rpc::provider(network, &via, true).await;
+            OnNode(Arc::new(Providers::one(network, provider)))
+        }
+
         /// A mock node for `network` behind a gateway, and a facilitator that
         /// reaches it only through the gateway.
         async fn behind_a_gateway(network: Network) -> (MockNode, Gateway, OnNode) {
             let node = MockNode::start(network).await;
-            let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = probe.local_addr().unwrap();
-            drop(probe);
-            let gateway = Gateway {
-                script: Default::default(),
-                node: node.url.clone(),
-                client: reqwest::Client::builder().no_proxy().build().unwrap(),
-                addr,
-                task: Default::default(),
-            };
-            gateway.start().await;
-            let mut via = node.clone();
-            via.url = format!("http://{addr}/");
-            let provider = test_rpc::provider(network, &via, true).await;
-            (
-                node,
-                gateway,
-                OnNode(Arc::new(Providers::one(network, provider))),
-            )
+            let gateway = gateway_to(node.url.clone()).await;
+            let facilitator = facilitator_via(network, &node, gateway.addr).await;
+            (node, gateway, facilitator)
+        }
+
+        /// [`behind_a_gateway`], reached through an RPC that answers every
+        /// request with a permanent redirect to that gateway, which the
+        /// facilitator follows. The gateway returned is the one behind.
+        async fn behind_a_redirect(network: Network) -> (MockNode, Gateway, OnNode) {
+            let node = MockNode::start(network).await;
+            let gateway = gateway_to(node.url.clone()).await;
+            let moved = gateway_to(format!("http://{}/", gateway.addr)).await;
+            moved.script.lock().unwrap().redirect_all = true;
+            let facilitator = facilitator_via(network, &node, moved.addr).await;
+            (node, gateway, facilitator)
         }
 
         /// `ESCROW_LIFECYCLE_AUTH` for the test, put back when it drops.
@@ -20020,6 +20100,190 @@ mod settle_idempotency_tests {
             )
             .await;
             assert_eq!(body(&first)["retryable"], json!(false), "{first:?}");
+        }
+
+        /// The node takes the transaction and the RPC answers a redirect to
+        /// an address where nothing listens: the HTTP client follows it and
+        /// reads a refused connection, which proves only that the redirected
+        /// request never left. The one before it did, so the order stays spent.
+        #[tokio::test]
+        async fn a_307_after_the_send_keeps_the_order_spent() {
+            let first = left_then_replayed(
+                "307-after-send",
+                &release(60, &payer(), B256::repeat_byte(0x61), in_ten_minutes()),
+                1,
+                |_, gateway| gateway.script_sends([SendAnswer::TakenThenRedirect(307)]),
+            )
+            .await;
+            assert_eq!(body(&first)["retryable"], json!(false), "{first:?}");
+        }
+
+        /// The same with a 302, which the client follows with a GET.
+        #[tokio::test]
+        async fn a_302_after_the_send_keeps_the_order_spent() {
+            let first = left_then_replayed(
+                "302-after-send",
+                &release(61, &payer(), B256::repeat_byte(0x62), in_ten_minutes()),
+                1,
+                |_, gateway| gateway.script_sends([SendAnswer::TakenThenRedirect(302)]),
+            )
+            .await;
+            assert_eq!(body(&first)["retryable"], json!(false), "{first:?}");
+        }
+
+        /// An RPC that answers every request with a permanent redirect to
+        /// where it lives now: the client follows it and the settle runs.
+        #[tokio::test]
+        async fn an_rpc_that_redirects_every_request_still_settles() {
+            let _armed = arm_settling();
+            let _mode = lifecycle_mode("enforce");
+            let _store = store();
+            let (node, _gateway, facilitator) = behind_a_redirect(Network::Base).await;
+            let order = release(62, &payer(), B256::repeat_byte(0x63), in_ten_minutes());
+            let answer = settle_on(&facilitator, "redirected-rpc", &order).await;
+            assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+            assert_eq!(node.sent().len(), 1);
+        }
+
+        /// The same RPC, and the node refuses a send (`txpool is full`): the
+        /// redirect counts as a request that left, never as one that may have
+        /// delivered, so the order stays spent and the signer's nonce still
+        /// goes back for its next transaction.
+        #[tokio::test]
+        async fn a_redirecting_rpc_still_gives_a_refused_nonce_back() {
+            let _armed = arm_settling();
+            let _mode = lifecycle_mode("enforce");
+            let _store = store();
+            let (node, gateway, facilitator) = behind_a_redirect(Network::Base).await;
+            gateway.script_sends([SendAnswer::Refused(-32000, "txpool is full")]);
+            let key = payer();
+            let refused = release(63, &key, B256::repeat_byte(0x64), in_ten_minutes());
+            let first = settle_on(&facilitator, "redirected-refused", &refused).await;
+            assert_eq!(body(&first)["error"], "broadcast_uncertain", "{first:?}");
+            let again = settle_on(&facilitator, "redirected-refused", &refused).await;
+            assert!(replayed(&again), "{again:?}");
+            let next = release(64, &key, B256::repeat_byte(0x65), in_ten_minutes());
+            let after = settle_on(&facilitator, "redirected-next", &next).await;
+            assert_eq!(after.0, StatusCode::OK, "{after:?}");
+            assert_eq!(node.sent().len(), 1, "only the next one left");
+            let nonces = gateway.nonces_received();
+            assert_eq!(nonces.len(), 2, "{nonces:?}");
+            assert_eq!(
+                nonces[0], nonces[1],
+                "the refused nonce is the next one's: {nonces:?}"
+            );
+        }
+
+        /// An environment variable for the test, put back when it drops.
+        struct EnvVar(&'static str, Option<String>);
+
+        fn env_var(name: &'static str, value: &str) -> EnvVar {
+            let was = std::env::var(name).ok();
+            std::env::set_var(name, value);
+            EnvVar(name, was)
+        }
+
+        impl Drop for EnvVar {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(value) => std::env::set_var(self.0, value),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+
+        /// The node takes the transaction and the RPC never answers: the
+        /// request times out, and a timeout proves nothing about the bytes
+        /// that left. The order stays spent.
+        #[tokio::test]
+        async fn a_send_that_times_out_keeps_the_order_spent() {
+            // Read when the provider builds its HTTP client, below.
+            let _timeout = env_var("RPC_REQUEST_TIMEOUT_SECS", "1");
+            let first = left_then_replayed(
+                "timeout-after-send",
+                &release(65, &payer(), B256::repeat_byte(0x66), in_ten_minutes()),
+                1,
+                |_, gateway| gateway.script_sends([SendAnswer::TakenThenSilent]),
+            )
+            .await;
+            assert_eq!(body(&first)["retryable"], json!(false), "{first:?}");
+        }
+
+        /// The node takes the transaction and the answer does not parse (a
+        /// page served in front of the RPC). The order stays spent.
+        #[tokio::test]
+        async fn an_unreadable_answer_after_the_send_keeps_the_order_spent() {
+            let first = left_then_replayed(
+                "unreadable-after-send",
+                &release(66, &payer(), B256::repeat_byte(0x67), in_ten_minutes()),
+                1,
+                |_, gateway| {
+                    gateway.script_sends([SendAnswer::TakenThenStatus(
+                        200,
+                        "<html>checking your browser</html>",
+                    )])
+                },
+            )
+            .await;
+            assert_eq!(body(&first)["retryable"], json!(false), "{first:?}");
+        }
+
+        /// What a node answers a send whose signer cannot pay for gas (a
+        /// Polygon node, for days in September 2026).
+        const UNFUNDED: &str = "insufficient funds for gas * price + value: balance 82861633384675957709, queued cost 82799377752610042973, tx cost 78463640160630732, overshot 16208008094715996";
+
+        /// The signer cannot pay for gas: the estimate is refused for funds
+        /// (not a revert, so the send goes on with the ceiling as its gas
+        /// limit) and the node refuses the send. A `release` or
+        /// `refundInEscrow` answers `broadcast_uncertain`, and the operator's
+        /// log still says that the signer cannot pay, with its margin.
+        #[tokio::test]
+        async fn a_signer_out_of_gas_still_logs_its_margin_on_a_lifecycle_call() {
+            let captured = CapturedLog::default();
+            let writer = captured.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            tracing::callsite::rebuild_interest_cache();
+            let _armed = arm_settling();
+            let _mode = lifecycle_mode("log");
+            let _store = store();
+            let calls = [
+                without_order(&release(
+                    67,
+                    &payer(),
+                    B256::repeat_byte(0x68),
+                    in_ten_minutes(),
+                )),
+                without_order(&refund(68, &payer(), B256::repeat_byte(0x69))),
+            ];
+            for (i, call) in calls.iter().enumerate() {
+                let (node, gateway, facilitator) = behind_a_gateway(Network::Base).await;
+                {
+                    let mut script = gateway.script.lock().unwrap();
+                    script.estimate_error =
+                        Some((-32000, "gas required exceeds allowance (27979)"));
+                    script.sends = VecDeque::from([SendAnswer::Refused(-32000, UNFUNDED)]);
+                }
+                let answer = settle_on(&facilitator, &format!("unfunded-{i}"), call).await;
+                assert_eq!(
+                    body(&answer)["error"],
+                    "broadcast_uncertain",
+                    "{i}: {answer:?}"
+                );
+                assert!(node.sent().is_empty(), "{i}");
+            }
+            let log = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+            assert_eq!(
+                log.matches("FACILITATOR SIGNER CANNOT PAY FOR GAS").count(),
+                2,
+                "one operator line per refused call: {log}"
+            );
+            assert!(log.contains("usable_wei"), "{log}");
         }
 
         /// A lost answer to one send: `broadcast_uncertain` names the one

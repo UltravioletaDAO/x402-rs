@@ -18,7 +18,12 @@
 - **A lifecycle order goes back only when nothing of its send left the
   facilitator.** The send records whether any of its attempts may have put the
   transaction in a node's hands, and only an attempt whose request never left
-  does not: a connection refused, a request that could not be built. When none
+  does not: a connection refused, a request that could not be built. A
+  redirect the RPC answers counts as a request that left, so a connection
+  refused at the address it points to does not give the order back: the node
+  behind the hop that redirected may hold the transaction. The redirect is
+  still followed (an RPC that redirects every request still settles), and a
+  node's refusal after one still gives the signer's nonce back. When none
   left (nothing was signed: refused here, or refused by the node at
   estimation; or every request of the send was refused that way), the order's
   nonce goes back and the same request can be sent again; so does the nonce of
@@ -39,7 +44,10 @@
   different ones. The same answers hold without a lifecycle order. Until now
   `txpool is full` answered `502` with `retryable: true` and
   `Retry-After: 30`, and so did a lost answer (a JSON-RPC internal error after
-  the node took the transaction), with or without a lifecycle order.
+  the node took the transaction), with or without a lifecycle order. The
+  operator's log line still reads the node's answer: a signer short of gas
+  logs `FACILITATOR SIGNER CANNOT PAY FOR GAS` with its usable margin, as
+  before.
 - `/accepts` never copies `lifecycleEnforced` or `lifecycleEnforcedVersion`
   into a merchant's requirement: like the declared signers, they are read
   from `/supported` only.
@@ -73,9 +81,11 @@
   handed back, even when the next attempt is refused (`txpool is full`) and no
   node took anything. That nonce then stays unused: the signer's next
   transactions take the nonces after it and wait behind it until the
-  facilitator trusts the chain's count again (120 s without a send from that
-  signer, or 300 s after the two counts drift apart). This holds for every
-  write above, `exact` included.
+  facilitator trusts the chain's count again: after 120 s without a send from
+  that signer, or at the first recount once the two counts have disagreed for
+  300 s. A recount follows a failed send or a receipt wait that ran out, and a
+  receipt wait is 900 s on Ethereum, so there the nonce can stay unused for up
+  to that long. This holds for every write above, `exact` included.
 
 ### Deploy
 

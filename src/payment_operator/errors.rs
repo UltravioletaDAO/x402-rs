@@ -63,6 +63,25 @@ pub enum OperatorError {
     #[error("Settlement unconfirmed: {0} on {1}")]
     SettlementUnconfirmed(crate::types::TransactionHash, Network),
 
+    /// A `release` / `refundInEscrow` send failed after one of its attempts
+    /// may have put the transaction in a node's hands (any answer: a node's
+    /// refusal, a nonce error, a lost answer), and no verdict came back. It
+    /// may be mined: never retryable, and the order's nonce stays
+    /// spent. It carries the hash when every attempt that may have left was the
+    /// same transaction (`BroadcastWitness::the_transaction`), and none when
+    /// the attempts signed different ones. A nonce error never makes the send
+    /// sign it again, so one transaction is the case.
+    #[error("the transaction may have been broadcast and no verdict was reached: {0}")]
+    BroadcastUncertain(String, Option<(crate::types::TransactionHash, Network)>),
+
+    /// An operator transaction that is not an `authorize` was about to be
+    /// built without a [`BroadcastWitness`](crate::chain::evm::BroadcastWitness).
+    /// Refused before anything is signed: a send without a witness is signed
+    /// again under the next nonce after a nonce error, and every operator call
+    /// but `authorize` moves escrowed funds the chain would move twice.
+    #[error("operator call {selector} needs a broadcast witness; nothing was sent")]
+    WitnessRequired { selector: String },
+
     #[error("JSON parsing error: {0}")]
     Json(#[from] serde_json::Error),
 

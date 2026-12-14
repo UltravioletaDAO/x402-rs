@@ -21,8 +21,19 @@ pub struct Config {
     pub table: String,
     pub admissions: bool,
 }
+/// The variable that switches new Hedera admissions on `network`:
+/// `HEDERA_ADMISSIONS_ENABLED_MAINNET` or `HEDERA_ADMISSIONS_ENABLED_TESTNET`.
+pub(crate) fn admissions_variable(network: Network) -> String {
+    let suffix = if network.is_testnet() {
+        "TESTNET"
+    } else {
+        "MAINNET"
+    };
+    format!("HEDERA_ADMISSIONS_ENABLED_{suffix}")
+}
+
 /// Whether new Hedera admissions are on, from the raw value of
-/// `HEDERA_ADMISSIONS_ENABLED_MAINNET` / `_TESTNET`: on unless it says "false".
+/// [`admissions_variable`]: on unless it says "false".
 pub(crate) fn admissions_enabled(raw: Option<&str>) -> bool {
     raw != Some("false")
 }
@@ -131,9 +142,7 @@ impl Config {
             settle_timeout: Duration::from_secs(timeout),
             table: required("HEDERA_SETTLEMENT_TABLE_NAME")?,
             admissions: admissions_enabled(
-                std::env::var(format!("HEDERA_ADMISSIONS_ENABLED_{suffix}"))
-                    .ok()
-                    .as_deref(),
+                std::env::var(admissions_variable(network)).ok().as_deref(),
             ),
         }))
     }
@@ -157,6 +166,21 @@ impl Config {
 #[cfg(test)]
 mod admissions_tests {
     use super::admissions_enabled;
+
+    /// One name per network, built in one place.
+    #[test]
+    fn each_network_has_its_admissions_variable() {
+        use super::admissions_variable;
+        use crate::network::Network;
+        assert_eq!(
+            admissions_variable(Network::Hedera),
+            "HEDERA_ADMISSIONS_ENABLED_MAINNET"
+        );
+        assert_eq!(
+            admissions_variable(Network::HederaTestnet),
+            "HEDERA_ADMISSIONS_ENABLED_TESTNET"
+        );
+    }
 
     /// New admissions are on unless the variable says exactly "false".
     #[test]

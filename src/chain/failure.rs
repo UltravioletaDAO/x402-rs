@@ -261,6 +261,16 @@ impl ChainFailure {
         }
     }
 
+    /// A transaction handed to the network with no verdict, known as such by
+    /// its caller rather than read from text (`OperatorError::BroadcastUncertain`,
+    /// whose text may hold anything the node said, a revert included).
+    pub fn broadcast_uncertain() -> Self {
+        Self {
+            stage: Stage::Broadcast,
+            reason: Reason::BroadcastUncertain,
+        }
+    }
+
     /// Classify a `{:?}`-rendered chain error.
     ///
     /// The input is the debug rendering because the handlers are generic over

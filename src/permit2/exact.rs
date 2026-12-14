@@ -543,6 +543,7 @@ where
             confirmations: 1,
             authorization_list: None,
             gas_kind: crate::chain::gas_ceiling::GasKind::ExactSettle,
+            witness: None,
         })
         .await?;
     let payer = MixedAddress::Evm(EvmAddress(checked.payer));

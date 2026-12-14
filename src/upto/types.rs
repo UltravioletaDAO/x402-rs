@@ -12,9 +12,8 @@ use crate::network::Network;
 // Constants
 // ============================================================================
 
-/// Canonical Uniswap Permit2 contract address (same on all EVM chains via CREATE2).
-pub const PERMIT2_ADDRESS: Address =
-    alloy::primitives::address!("0x000000000022D473030F116dDEE9F6B43aC78BA3");
+// The canonical Permit2 address lives in `crate::permit2`, shared with
+// `exact`'s Permit2 path.
 
 /// x402 UptoPermit2Proxy contract address (vanity-mined, same on all EVM chains via CREATE2).
 ///

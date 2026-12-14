@@ -114,7 +114,7 @@ impl ParsedEscrowRequest {
 ///
 /// This is called from handlers.rs when scheme="escrow" is detected.
 /// Dispatches to the appropriate action based on the "action" field.
-#[instrument(skip_all, err, fields(network))]
+#[instrument(skip_all, err(Debug), fields(network))]
 pub async fn settle_escrow<F>(body: &str, facilitator: &F) -> Result<SettleResponse, OperatorError>
 where
     F: HasProviderMap,
@@ -178,7 +178,7 @@ where
 /// - Correct contract addresses (escrow, token_collector)
 /// - Payer has sufficient token balance
 /// - Authorization.to matches token_collector
-#[instrument(skip_all, err)]
+#[instrument(skip_all, err(Debug))]
 pub async fn verify_escrow<F>(
     body: &str,
     facilitator: &F,
@@ -425,7 +425,7 @@ async fn check_token_balance(
 ///
 /// Calls getHash(paymentInfo) then paymentState(hash) to return the
 /// current escrow state (capturable, refundable amounts).
-#[instrument(skip_all, err)]
+#[instrument(skip_all, err(Debug))]
 pub async fn query_escrow_state<F>(
     body: &str,
     facilitator: &F,
@@ -914,7 +914,7 @@ fn assert_receiver_is_payee(
 /// The merchant's operator is bound to a specific escrow/tokenCollector pair,
 /// so we MUST pass the merchant's tokenCollector — using our hardcoded one
 /// causes `OnlyAuthCaptureEscrow` reverts when the merchant uses CREATE3.
-#[instrument(skip_all, err)]
+#[instrument(skip_all, err(Debug))]
 async fn execute_authorize(
     escrow_payload: &EscrowPayload,
     extra: &EscrowExtra,
@@ -969,7 +969,7 @@ async fn execute_authorize(
 /// The PaymentOperator contract checks msg.sender == operator for access control.
 /// The operator is one this facilitator declares for the network
 /// ([`assert_served_on_network`]).
-#[instrument(skip_all, err)]
+#[instrument(skip_all, err(Debug))]
 async fn execute_release(
     lifecycle: &EscrowLifecyclePayload,
     extra: &EscrowExtra,
@@ -1060,7 +1060,7 @@ async fn execute_release(
 /// The amount parameter is uint120 in the ABI.
 /// The operator is one this facilitator declares for the network
 /// ([`assert_served_on_network`]).
-#[instrument(skip_all, err)]
+#[instrument(skip_all, err(Debug))]
 async fn execute_refund_in_escrow(
     lifecycle: &EscrowLifecyclePayload,
     extra: &EscrowExtra,

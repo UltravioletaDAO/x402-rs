@@ -75,7 +75,8 @@ pub const GAS_OVER_LIMIT_CODE: &str = "gas_over_limit";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GasKind {
     /// An `exact` settle: the token's `transferWithAuthorization`, signed by
-    /// an EOA or by a deployed contract wallet (EIP-1271).
+    /// an EOA or by a deployed contract wallet (EIP-1271), or the `exact`
+    /// Permit2 proxy's `settle` (`crate::permit2::exact`).
     ExactSettle,
     /// An `exact` settle that first deploys the payer's wallet through its
     /// EIP-6492 factory, in one Multicall3 transaction. Unreachable while an

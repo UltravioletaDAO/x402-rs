@@ -993,7 +993,9 @@ jobs:
             -target=aws_cloudwatch_metric_alarm.network_startup_probe \
             -target=aws_cloudwatch_log_metric_filter.receipt_store_failure \
             -target=aws_cloudwatch_metric_alarm.receipt_store_dynamodb_errors \
-            -target=aws_cloudwatch_metric_alarm.receipt_store_latency
+            -target=aws_cloudwatch_metric_alarm.receipt_store_latency \
+            -target=aws_cloudwatch_log_metric_filter.discovery_catalog_near_limit \
+            -target=aws_cloudwatch_metric_alarm.discovery_catalog_near_limit
 
       # The wait and the health check run whenever the image apply RAN, even if it or a
       # step after it failed. Skipping the two leaves a service that may already have

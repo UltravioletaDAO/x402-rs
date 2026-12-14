@@ -81,6 +81,7 @@ mod facilitator_local;
 mod fhe_proxy;
 mod from_env;
 mod handlers;
+mod heap_trim;
 mod idempotency_store;
 mod interop;
 mod ip_allowlist;
@@ -94,6 +95,7 @@ mod networks_json;
 mod nonce_store;
 mod openapi;
 mod payment_operator;
+mod permit2;
 mod provider_cache;
 mod rate_policy;
 mod readiness;
@@ -597,6 +599,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or(0),
         "tokio worker threads"
     );
+
+    // Give back the heap glibc keeps after large, short-lived allocations: a
+    // full catalog read peaks near 600 MB and its freed memory used to stay
+    // resident, a step per reload, until the task hit its limit (heap_trim).
+    let _heap_trim_handle = heap_trim::start();
 
     // Per-IP rate limits. Every budget, its default, its override variables and
     // the reason for its number live in ONE place, `rate_policy` (see

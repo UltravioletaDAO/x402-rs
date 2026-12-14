@@ -151,42 +151,54 @@ durable-evidence and other unsupported extensions.
 | **USDT** | Arbitrum, Celo, Optimism, Monad |
 | **PYUSD** | Ethereum, Solana (Token-2022) |
 | **USDG** | Robinhood Chain (Paxos Global Dollar, EIP-712 domain "Global Dollar" v1) |
+| **CAUD** | Polygon (Cloud AUD, 1 CAUD = 1 AUD, 8 decimals; no ERC-3009: Permit2 only, see below) |
 | **RLUSD** | XRPL |
 | **XRP** | XRPL (native) |
 
 **Exact payment stablecoins:**
 
-| Network | USDC | AUSD | EURC | USDT | PYUSD | USDG | RLUSD |
-|---------|:----:|:----:|:----:|:----:|:-----:|:----:|:-----:|
-| Ethereum | Y | Y | Y | - | Y | - | - |
-| Base | Y | - | Y | - | - | - | - |
-| Arbitrum | Y | Y | - | Y | - | - | - |
-| Optimism | Y | - | - | Y | - | - | - |
-| Polygon | Y | Y | - | - | - | - | - |
-| Avalanche | Y | Y | Y | - | - | - | - |
-| Celo | Y | - | - | Y | - | - | - |
-| BSC | - | Y | - | - | - | - | - |
-| Monad | Y | Y | - | Y | - | - | - |
-| HyperEVM | Y | - | - | - | - | - | - |
-| Unichain | Y | - | - | - | - | - | - |
-| Scroll | Y | - | - | - | - | - | - |
-| Robinhood Chain | - | - | - | - | - | Y | - |
-| HashKey Chain (mainnet + testnet) | Y | - | - | - | - | - | - |
-| Arc (mainnet + testnet) | Y | - | Y | - | - | - | - |
-| Hedera (mainnet + testnet) | Y | - | - | - | - | - | - |
-| SKALE Base | Y | - | - | - | - | - | - |
-| Solana | Y | Y | - | - | Y | - | - |
-| Sui | Y | - | - | - | - | - | - |
-| Fogo | Y | - | - | - | - | - | - |
-| NEAR | Y | - | - | - | - | - | - |
-| Stellar | Y | - | - | - | - | - | - |
-| Algorand | Y | - | - | - | - | - | - |
-| XRPL | Y | - | - | - | - | - | Y |
+| Network | USDC | AUSD | EURC | USDT | PYUSD | CAUD | USDG | RLUSD |
+|---------|:----:|:----:|:----:|:----:|:-----:|:----:|:----:|:-----:|
+| Ethereum | Y | Y | Y | - | Y | - | - | - |
+| Base | Y | - | Y | - | - | - | - | - |
+| Arbitrum | Y | Y | - | Y | - | - | - | - |
+| Optimism | Y | - | - | Y | - | - | - | - |
+| Polygon | Y | Y | - | - | - | Y | - | - |
+| Avalanche | Y | Y | Y | - | - | - | - | - |
+| Celo | Y | - | - | Y | - | - | - | - |
+| BSC | - | Y | - | - | - | - | - | - |
+| Monad | Y | Y | - | Y | - | - | - | - |
+| HyperEVM | Y | - | - | - | - | - | - | - |
+| Unichain | Y | - | - | - | - | - | - | - |
+| Scroll | Y | - | - | - | - | - | - | - |
+| Robinhood Chain | - | - | - | - | - | - | Y | - |
+| HashKey Chain (mainnet + testnet) | Y | - | - | - | - | - | - | - |
+| Arc (mainnet + testnet) | Y | - | Y | - | - | - | - | - |
+| Hedera (mainnet + testnet) | Y | - | - | - | - | - | - | - |
+| SKALE Base | Y | - | - | - | - | - | - | - |
+| Solana | Y | Y | - | - | Y | - | - | - |
+| Sui | Y | - | - | - | - | - | - | - |
+| Fogo | Y | - | - | - | - | - | - | - |
+| NEAR | Y | - | - | - | - | - | - | - |
+| Stellar | Y | - | - | - | - | - | - | - |
+| Algorand | Y | - | - | - | - | - | - | - |
+| XRPL | Y | - | - | - | - | - | - | Y |
 
 > **Arc and Hedera note**: both are served on mainnet *and* testnet as of
 > 2026-09-17 03:08Z. Each network still has its own independent activation
 > switch, so a self-hosted instance may serve neither — `/supported` is what
 > decides. Hedera accepts native USDC; HBAR pays sponsor network fees only.
+>
+> **CAUD note**: CAUD has neither ERC-3009 nor EIP-2612, so it is paid with
+> `exact` and `extra.assetTransferMethod: "permit2"` (x402 v2 only): the payer
+> approves Permit2 once, signs a `PermitWitnessTransferFrom` with the
+> `x402ExactPermit2Proxy` as spender, and the facilitator calls the proxy's
+> `settle`, which moves exactly the signed amount to the signed recipient.
+> `/supported` lists it with `"assetTransferMethod": "permit2"` on Polygon's
+> CAIP-2 entry (`eip155:137`, x402 v2), not on the v1 `polygon` one. `upto`
+> takes it on Polygon as well (spender the `x402UptoPermit2Proxy`, the
+> witness naming `/supported`'s `facilitatorAddress`), in its 8-decimal
+> atomic units.
 >
 > **XRPL note**: In addition to USDC (issued token), XRPL also supports **RLUSD** (issued token) and **native XRP**. These are not EIP-3009 tokens, so they are not tracked by `scripts/stablecoin_matrix.py` (which only enumerates EIP-3009 stablecoins). See `docs/plans/xrpl-native-x402-integration-plan.md`.
 

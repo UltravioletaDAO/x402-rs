@@ -1,6 +1,6 @@
 # Changelog
 
-## [2.60.4] - 2026-12-03
+## [2.62.0] - 2026-12-15
 
 ### Escrow lifecycle orders
 
@@ -102,6 +102,154 @@
   of the variables `/supported` reads, no `.env`.
 - `HEDERA_ADMISSIONS_ENABLED_MAINNET` / `_TESTNET` is spelled in one place
   (`chain::hedera::config::admissions_variable`).
+
+## [2.61.0] - 2026-12-14
+
+### exact: Permit2 asset transfer method on EVM
+
+- `/verify` and `/settle` read the x402 v2 `exact` EVM payload whose asset
+  moves through Permit2 (`extra.assetTransferMethod: "permit2"`, x402
+  Foundation `specs/schemes/exact/scheme_exact_evm.md`): `signature` plus
+  `permit2Authorization {from, permitted {token, amount}, spender, nonce,
+  deadline, witness {to, validAfter}}`. Such a body answered `400
+  invalid_request_body` ("data did not match any variant of untagged enum
+  VerifyRequestEnvelope"). Both the spec's request (`paymentPayload` with
+  `resource` and `accepted`, beside `paymentRequirements`) and this
+  facilitator's own v2 shape (`resource` and `accepted` at the top level) are
+  read; the spec's is claimed only on an EVM network and only when its
+  `payload` carries exactly `signature` and `permit2Authorization`. Every
+  payload shape read before still reads the same; the new one needs
+  `permit2Authorization`, which none of them has.
+- Verify, before any RPC: network and scheme, the proxy listed on the
+  network, the asset on the network's allow-list and Permit2-only, `permitted.token` is the `asset`, `spender` is
+  the `x402ExactPermit2Proxy` (`0x402085c248EeA27D92E8b30b2C58ed07f9E20001`),
+  `witness.to` is the `payTo`, `permitted.amount` equals the required amount
+  and is not zero, `deadline` at least 6 s ahead, `validAfter` not in the
+  future, and the EIP-712 `PermitWitnessTransferFrom` signature (Permit2's
+  domain) recovering `from` (65 bytes, `v` 27/28, low `s`). Then on chain:
+  the proxy has code, the Permit2 nonce is unspent (`nonceBitmap`), the
+  payer's allowance to Permit2 and balance cover the amount, and the
+  settlement simulates. Refusals are `200 isValid:false` with the reference
+  implementations' tokens (`invalid_permit2_spender`,
+  `invalid_permit2_recipient_mismatch`, `permit2_amount_mismatch`,
+  `permit2_deadline_expired`, `permit2_not_yet_valid`,
+  `permit2_token_mismatch`, `invalid_permit2_signature`,
+  `permit2_invalid_nonce`, `permit2_allowance_required`,
+  `permit2_proxy_not_deployed`, `permit2_simulation_failed`,
+  `permit2_invalid_amount`).
+- Settle runs the same checks and sends the proxy's `settle(permit, owner,
+  witness, signature)` through the `exact` EVM send path (signer rotation,
+  nonce manager, gas estimate and the `exact` gas ceiling, writer lease). The
+  proxy moves exactly the signed amount to the signed recipient.
+- Scope: an EOA signature only (no EIP-1271/EIP-6492 on this path), no gas
+  sponsoring extensions (the payer approves Permit2 beforehand), x402 v2 only
+  (a v1 body carrying a Permit2 payload is `400 permit2_requires_x402_v2`),
+  and only for Permit2-only tokens: a Permit2 payload for an ERC-3009 token is
+  `unsupported_asset_transfer_method`.
+
+### CAUD on Polygon
+
+- CAUD (Cloud AUD, 1 CAUD = 1 AUD, `0xB1EF313E3119e13f827E14D7c90E03180ac828ed`,
+  8 decimals) joins Polygon's `exact` tokens. It has neither ERC-3009 nor
+  EIP-2612, so it is Permit2-only: `/supported` lists it with
+  `"assetTransferMethod": "permit2"` (a key absent from every other token),
+  only where the `exact` Permit2 proxy is listed and only on the network's
+  CAIP-2 entry (x402 v2: the v1 `polygon` entry, which no Permit2 payload can
+  pay, keeps its other tokens without it); `/networks.json` carries the same
+  `assetTransferMethod` on its entry. An EIP-3009 payload naming it is
+  refused before any RPC. The facilitator receipt rail stays ERC-3009 only.
+- `upto` takes CAUD on Polygon, where its proxy is deployed: its allow-list
+  is the network's, and every `upto` amount (the signed ceiling, the charge,
+  the allowance and balance reads, the settle call) is the token's own atomic
+  units, so 8 decimals pass through unconverted. A charge above the signed
+  ceiling is refused before anything is sent. `/supported` is unchanged for
+  `upto` (its kinds list no tokens).
+- `upto` screens its payer (`permit2Authorization.from`) and its recipient
+  (`witness.to`) against the compliance lists, on verify and on settle (a zero
+  charge included) and before anything is asked of the chain, through the
+  screening an `exact` EVM payment gets (`Facilitator::screen_evm_payment_parties`,
+  audit-logged with the token's symbol and atomic amount). A blocked party
+  answers `Address blocked: <reason>` in `upto`'s error shape; lists that
+  cannot be read refuse (`Compliance screening unavailable`).
+- `upto` reads the Permit2 allowance, the payer's balance and the proxy's code
+  through the shared `permit2` module; the move changes none of its answers.
+
+## [2.60.5] - 2026-12-11
+
+### Memory
+
+- Freed heap goes back to the system: a background task calls glibc's
+  `malloc_trim(0)` on a blocking thread every `MALLOC_TRIM_SECS` (30 by
+  default; `0` turns it off) and logs at info when a trim returns 64 MB or
+  more, with the resident memory before and after. A full read of the Bazaar
+  catalog peaks near 600 MB and glibc kept what it freed, so each task's
+  memory climbed in steps after every reload and never came down, at 1024 MB
+  and again at 2048 MB. Replayed on a copy of the production catalog, a round
+  of full reads leaves the process at 204 MB with a trim after it instead of
+  982 MB; a trim takes about 21 ms. Only on Linux with glibc, which the image
+  runs; elsewhere it does nothing.
+
+### Bazaar catalog limit
+
+- A settlement no longer brings a new listing into a full catalog: the
+  `DISCOVERY_MAX_REGISTERED` limit now holds for listings registered from a
+  discoverable settlement too, as for `POST /discovery/register`.
+- The `discovery-catalog-near-limit` alarm stays in ALARM for a day after
+  the last hour that breached, instead of alternating with OK every quiet
+  hour, and the line it counts changed.
+
+### Logging
+
+- Text a request carries is written to the log escaped: the payload of a
+  malformed `/verify`, deserialization errors on `/verify` and `/settle`, the
+  errors of the `upto` and escrow schemes, a settle's `Idempotency-Key`, and
+  the type a registration submits.
+- `/skill.md` and `/llms-full.txt` list `409 catalog_full`, and say which
+  hosts registration refuses.
+
+## [2.60.4] - 2026-12-11
+
+### Bazaar catalog memory
+
+- Registrations queued behind each other are saved to the catalog together:
+  one read and one write of the stored catalog for the lot, where each
+  registration used to read and rewrite all of it.
+- A task holds one whole copy of the catalog in flight at a time. A
+  registration's read-modify-write and the refresh that follows another
+  task's write wait for each other instead of each parsing its own copy side
+  by side. Replayed on a copy of the production catalog (7 769 listings), the
+  memory a task settles at goes from 982 MB to 761 MB with the hourly
+  snapshot running alongside every read, and to 600 MB without it.
+- `POST /discovery/register` takes no new URL once the catalog holds
+  `DISCOVERY_MAX_REGISTERED` listings (10 000, set in the production task
+  and published as `GET /discovery/config` `catalog.maxRegistered`): it
+  answers `409` with `errorCode: catalog_full` and the limit. A URL already
+  held is still re-registered, and nothing held is removed.
+  `DISCOVERY_MAX_RESOURCES` bounds aggregated copies only; a registered
+  listing is never evicted, so registrations had no bound. At the rates
+  since mid-November the limit lasts between about ten days and a month, so
+  a new alarm (`discovery-catalog-near-limit`) fires once the catalog holds
+  80 percent of it, and on every refusal at it.
+
+### Bazaar outbound guard
+
+- One rule says which hosts no outbound request may target, checked before
+  any DNS lookup, and it is shared by registration, the health prober and
+  the aggregator's redirects (`refuse_host`):
+  - an IP literal is checked as an address, IPv6 in brackets included
+    (`[::1]`, `[::ffff:10.11.12.13]`);
+  - a name that spells a private, loopback, link-local or metadata address is
+    refused like the address (`10.11.12.13.nip.io`,
+    `x-169-254-0-9.nip.io`; on wildcard-DNS services also the hex and
+    IPv6 spellings, `x-0a0b0c0d.nip.io`, `fe80--9.sslip.io`);
+  - every host under a DNS-rebinding service is refused.
+  A name that spells a public address (`8-8-4-4.sslip.io`) registers
+  and is probed as before. The import filter, and the retention pass that
+  applies it to what is stored, are unchanged: the prober classes a stored
+  listing the rule refuses as unprobeable without any lookup, and nothing
+  stored is removed for it.
+- An IPv6 address that carries an IPv4 one (IPv4-compatible, NAT64
+  `64:ff9b::/96`) is checked as that IPv4, like an IPv4-mapped one already was.
 
 ## [2.60.3] - 2026-12-01
 

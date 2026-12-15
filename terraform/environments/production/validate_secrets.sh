@@ -2,9 +2,11 @@
 # ============================================================================
 # Secrets Validation Script
 # ============================================================================
-# This script validates that the facilitator's secrets exist in SSM Parameter Store
-# (/facilitator/<name without "facilitator-">, the copies the task reads since
-# decision 266) and have the correct structure before deploying infrastructure changes.
+# This script validates the SSM parameters the facilitator task reads (decision 266,
+# secrets.tf): the field parameter where the task reads a field
+# (/facilitator/<name>/private_key, NEAR's account_id too), the whole parameter where it
+# reads the whole value (Stellar), and the per-network RPC parameters -- never the
+# whole-JSON copies beside the fields, which nothing keeps current.
 #
 # Usage:
 #   ./validate_secrets.sh [--region us-east-2]
@@ -60,9 +62,12 @@ read_rpc_bundle() {
     echo "$found" | jq 'map({key: (.k | split("/") | last), value: .v}) | from_entries'
 }
 
-# The value of a facilitator secret, from its SSM copy; fails when there is none.
+# The value of a facilitator secret's parameter, or of one of its fields
+# (/facilitator/<name>/<field>); fails when there is none.
 read_param() {
-    aws ssm get-parameter --name "$(param_name "$1")" --with-decryption \
+    local name
+    name="$(param_name "$1")${2:+/$2}"
+    aws ssm get-parameter --name "$name" --with-decryption \
         --region "$REGION" --query 'Parameter.Value' --output text 2> /dev/null
 }
 
@@ -98,21 +103,15 @@ declare -a evm_secrets=(
 )
 
 for secret_name in "${evm_secrets[@]}"; do
-    if secret_value=$(read_param "$secret_name"); then
-
-        if echo "$secret_value" | jq -e '.private_key' > /dev/null 2>&1; then
-            private_key=$(echo "$secret_value" | jq -r '.private_key')
-            if [[ -n "$private_key" && "$private_key" != "null" ]]; then
-                # User is always on stream — never print any portion of the key.
-                success "$secret_name: Valid (private_key: set)"
-            else
-                error "$secret_name: Empty or null private_key"
-            fi
+    if private_key=$(read_param "$secret_name" private_key); then
+        if [[ -n "$private_key" && "$private_key" != "null" ]]; then
+            # User is always on stream — never print any portion of the key.
+            success "$secret_name: Valid ($(param_name "$secret_name")/private_key: set)"
         else
-            error "$secret_name: Missing 'private_key' field in JSON"
+            error "$secret_name: $(param_name "$secret_name")/private_key is empty"
         fi
     else
-        error "$secret_name: $(param_name "$secret_name") not found in SSM"
+        error "$secret_name: $(param_name "$secret_name")/private_key not found in SSM"
     fi
 done
 
@@ -126,17 +125,15 @@ declare -a solana_secrets=(
 )
 
 for secret_name in "${solana_secrets[@]}"; do
-    if secret_value=$(read_param "$secret_name"); then
-
-        if echo "$secret_value" | jq -e '.private_key' > /dev/null 2>&1; then
-            private_key=$(echo "$secret_value" | jq -r '.private_key')
+    if private_key=$(read_param "$secret_name" private_key); then
+        if [[ -n "$private_key" && "$private_key" != "null" ]]; then
             # User is always on stream — never print any portion of the key.
-            success "$secret_name: Valid (private_key: set)"
+            success "$secret_name: Valid ($(param_name "$secret_name")/private_key: set)"
         else
-            error "$secret_name: Missing 'private_key' field in JSON"
+            error "$secret_name: $(param_name "$secret_name")/private_key is empty"
         fi
     else
-        error "$secret_name: $(param_name "$secret_name") not found in SSM"
+        error "$secret_name: $(param_name "$secret_name")/private_key not found in SSM"
     fi
 done
 
@@ -149,26 +146,15 @@ declare -a near_secrets=(
 )
 
 for secret_name in "${near_secrets[@]}"; do
-    if secret_value=$(read_param "$secret_name"); then
-
-        has_private_key=$(echo "$secret_value" | jq -e '.private_key' > /dev/null 2>&1 && echo "yes" || echo "no")
-        has_account_id=$(echo "$secret_value" | jq -e '.account_id' > /dev/null 2>&1 && echo "yes" || echo "no")
-
-        if [[ "$has_private_key" == "yes" && "$has_account_id" == "yes" ]]; then
-            private_key=$(echo "$secret_value" | jq -r '.private_key')
-            account_id=$(echo "$secret_value" | jq -r '.account_id')
-            # User is always on stream — never print any portion of the key.
-            success "$secret_name: Valid (account: $account_id, key: set)"
-        else
-            if [[ "$has_private_key" == "no" ]]; then
-                error "$secret_name: Missing 'private_key' field"
-            fi
-            if [[ "$has_account_id" == "no" ]]; then
-                error "$secret_name: Missing 'account_id' field"
-            fi
-        fi
+    base=$(param_name "$secret_name")
+    private_key=$(read_param "$secret_name" private_key) || private_key=""
+    account_id=$(read_param "$secret_name" account_id) || account_id=""
+    if [[ -n "$private_key" && -n "$account_id" ]]; then
+        # User is always on stream — never print any portion of the key.
+        success "$secret_name: Valid ($base/account_id: $account_id, $base/private_key: set)"
     else
-        error "$secret_name: $(param_name "$secret_name") not found in SSM"
+        [[ -n "$private_key" ]] || error "$secret_name: $base/private_key missing or empty in SSM"
+        [[ -n "$account_id" ]] || error "$secret_name: $base/account_id missing or empty in SSM"
     fi
 done
 

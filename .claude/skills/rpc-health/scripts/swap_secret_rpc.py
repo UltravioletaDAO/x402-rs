@@ -4,7 +4,7 @@
 The facilitator task reads each RPC from its own SSM parameter,
 /facilitator/rpc-mainnet/<key> (or rpc-testnet), since decision 266; Secrets Manager is
 being emptied. This writes that parameter, from a file in /dev/shm only this user can read
-(never the URL in the put-parameter argv), and reads it back.
+(never the URL in argv), and reads it back.
 
 Until the balances Lambda reads SSM too, it still reads the facilitator-rpc-mainnet bundle in
 Secrets Manager: while that secret exists, the same key is updated there, read-modify-write.
@@ -54,17 +54,24 @@ def read_parameter(name, region):
     return out.stdout[:-1] if out.stdout.endswith("\n") else out.stdout
 
 
-def write_parameter(name, value, region):
+def through_a_file(value, *command):
+    """Runs `aws *command`, with `{file}` in it replaced by file:// of a mode-600 file holding the
+    value: in /dev/shm where there is one (Linux), else the temp directory. Removed right after.
+    The value never reaches argv, where `ps` would show it."""
     shm = "/dev/shm" if os.path.isdir("/dev/shm") else None
-    fd, path = tempfile.mkstemp(dir=shm, prefix="rpc-url-")
+    fd, path = tempfile.mkstemp(dir=shm, prefix="rpc-")
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as handle:
             handle.write(value)
-        aws("ssm", "put-parameter", "--name", name, "--type", "SecureString", "--key-id", KMS_KEY,
-            "--overwrite", "--value", f"file://{path}", "--region", region)
+        return aws(*[f"file://{path}" if arg == "{file}" else arg for arg in command])
     finally:
         os.unlink(path)
+
+
+def write_parameter(name, value, region):
+    through_a_file(value, "ssm", "put-parameter", "--name", name, "--type", "SecureString",
+                   "--key-id", KMS_KEY, "--overwrite", "--value", "{file}", "--region", region)
 
 
 def update_bundle(secret, key, url, region):
@@ -84,8 +91,9 @@ def update_bundle(secret, key, url, region):
     keys_before = sorted(current)
     updated = dict(current)
     updated[key] = url
-    aws("secretsmanager", "update-secret", "--secret-id", secret, "--region", region,
-        "--secret-string", json.dumps(updated))
+    # The whole bundle, other keyed URLs included: through a file, never in argv.
+    through_a_file(json.dumps(updated), "secretsmanager", "update-secret", "--secret-id", secret,
+                   "--region", region, "--secret-string", "{file}")
     after = json.loads(aws("secretsmanager", "get-secret-value", "--secret-id", secret,
                            "--region", region, "--query", "SecretString", "--output", "text").stdout)
     if set(keys_before) - set(after):

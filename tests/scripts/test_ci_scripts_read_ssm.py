@@ -6,9 +6,10 @@ facilitator secret breaks the day that secret is deleted, or keeps writing a val
 scripts/facilitator_params.py is the one place that maps `facilitator-<name>[/field]` to
 `/facilitator/<name>[/field]`.
 
-EXEMPT lists the files that still call Secrets Manager, each with why, and the facilitator
-secret names each may mention: none, for a file that reads another project's secret or one that
-no longer exists, so it cannot quietly start reading a live one.
+EXEMPT lists the files that still mention Secrets Manager, each with why, and the facilitator-*
+names each may write: never a live one and never one built from parts, for a file that reads
+another project's secret or one that no longer exists, so it cannot quietly start reading a live
+one.
 
 Offline: the files are read as text; the CLI path of facilitator_params runs against a stub `aws`.
 
@@ -28,21 +29,25 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-SCANNED = ["scripts", "tests", ".claude/skills", "lambda"]
-SCANNED_FILES = sorted((REPO / "terraform" / "environments" / "production").glob("*.sh"))
-SUFFIXES = {".py", ".sh", ".mjs", ".js", ".ts"}
+SCANNED_DIRS = ["scripts", "tests", ".claude/skills", "lambda", "src", "crates"]
+SCANNED_FILES = [REPO / "Cargo.toml"] + sorted((REPO / "terraform" / "environments" / "production").glob("*.sh"))
+SUFFIXES = {".py", ".sh", ".bash", ".mjs", ".cjs", ".js", ".ts", ".rs", ".toml",
+            ".ps1", ".psm1", ".bat", ".cmd"}
+# Not scanned: prose (.md), fixtures (.json), Terraform (.tf) and the workflows. Terraform's
+# Secrets Manager references are the last cut of the move, held by the plan and the drift gate;
+# no workflow reads a secret.
 
-# A call to Secrets Manager: a boto3 client, the CLI, or the CLI as a subprocess argument list.
-SM_CALL = re.compile(
-    r"""client\(\s*['"]secretsmanager['"]"""
-    r"""|\baws\s+secretsmanager\b"""
-    r"""|['"]aws['"]\s*,\s*['"]secretsmanager['"]"""
-    r"""|['"]secretsmanager['"]\s*,\s*['"](?:get|put|create|update|describe|delete|list)-"""
-)
-FACILITATOR_NAME = re.compile(r"facilitator-[a-z0-9][a-z0-9-]*[a-z0-9]")
+# Any mention of the service in code, not only the call shapes seen so far: every SDK and the
+# CLI spell it so (secretsmanager, SecretsManager, aws_sdk_secretsmanager,
+# @aws-sdk/client-secrets-manager), and AWS Tools for PowerShell names its cmdlets
+# Verb-SEC<Noun> (Get-SECSecretValue). A mention is enough to be listed: EXEMPT says why.
+SM_TOKEN = re.compile(r"(?i:secrets-?manager)|\b[A-Z][a-z]+-SEC[A-Z][A-Za-z]*\b")
+NAME_RUN = re.compile(r"facilitator-[a-z0-9-]*")
+# After a name, the start of something that builds one: a format field, a variable, a concat.
+BUILDS = re.compile(r"""[{$%]|['"]?\s*(?:\+|\.format\b|\bf['"])""")
 
 # The facilitator's secrets still in Secrets Manager (2026-12-15), the copies of which the task
-# reads from SSM. A file that is exempt for reading something else may name none of them.
+# reads from SSM.
 LIVE = {
     "facilitator-algorand-mnemonic-mainnet",
     "facilitator-algorand-mnemonic-testnet",
@@ -76,52 +81,77 @@ LIVE = {
     "facilitator-testnet-solana-keypair",
 }
 
-ANY_LIVE = None  # the file may read live facilitator secrets until the change named in its reason
+# A file that reads live facilitator secrets on purpose until the change its reason names.
+ANY_LIVE = None
+TEST_BUYER = "reads facilitator-test-buyer, which exists in no region"
+LIGHTHOUSE = "reads lighthouse-buyer-tester, another project's secret"
+KARMACADABRA = "handles the karmacadabra-facilitator-* secrets of the extraction, which exist no more"
+# File -> (why it may mention Secrets Manager, the facilitator-* names it may write). Every
+# facilitator-* name in a file with a set is one of those, written out whole: none of them live,
+# none built from parts.
 EXEMPT: dict[str, tuple[str, object]] = {
     "scripts/verificar_ssm_igual.py": (
         "compares each secret with its SSM copy; retired with the Terraform cut", ANY_LIVE),
+    "tests/scripts/test_verificar_ssm_igual.py": ("the test of the above", ANY_LIVE),
     "lambda/balances/handler.py": (
-        "the balances Lambda reads facilitator-rpc-mainnet until it is moved to SSM",
-        {"facilitator-rpc-mainnet"}),
+        "the balances Lambda reads facilitator-rpc-mainnet until it is moved to SSM", ANY_LIVE),
     ".claude/skills/rpc-health/scripts/swap_secret_rpc.py": (
-        "keeps the RPC bundle the balances Lambda reads in step, until the Lambda reads SSM",
-        {"facilitator-rpc-mainnet", "facilitator-rpc-testnet"}),
-    "scripts/check_version.py": (
-        "reads facilitator-test-buyer, which exists in no region", set()),
+        "keeps the RPC bundle the balances Lambda reads in step, until the Lambda reads SSM", ANY_LIVE),
+    "Cargo.toml": ("aws-sdk-secretsmanager, for src/ip_allowlist.rs until it reads SSM", set()),
+    "src/ip_allowlist.rs": ("reads uvd/allowlist/home from Secrets Manager until it reads SSM", set()),
+    "src/main.rs": ("starts the IP allowlist above", set()),
+    "tests/scripts/test_ci_bazaar_token.py": (
+        "asserts no Terraform secret holds the bazaar token; calls nothing",
+        {"facilitator-bazaar-admin-token", "facilitator-bazaar-admin-token-old"}),
+    "tests/scripts/test_ci_cost_defaults.py": ("names the Secrets Manager VPC endpoint; calls nothing", set()),
+    "scripts/check_version.py": (TEST_BUYER, {"facilitator-test-buyer"}),
     "tests/integration/test_complete_flow.py": (
-        "reads facilitator-test-buyer and -seller, which exist in no region", set()),
-    "tests/integration/test_glue_payment.py": ("reads facilitator-test-buyer, which exists in no region", set()),
-    "tests/integration/test_payment_stress.py": ("reads facilitator-test-buyer, which exists in no region", set()),
-    "tests/integration/test_quick_payment.py": ("reads facilitator-test-buyer, which exists in no region", set()),
-    "tests/integration/test_x402_integration.py": ("reads facilitator-test-buyer, which exists in no region", set()),
-    "tests/escrow/debug_authorize.py": ("reads lighthouse-buyer-tester, another project's secret", set()),
-    "tests/escrow/debug_erc3009.py": ("reads lighthouse-buyer-tester, another project's secret", set()),
-    "tests/escrow/deploy_operator.py": ("reads lighthouse-buyer-tester, another project's secret", set()),
-    "tests/escrow/test_direct_authorize.py": ("reads lighthouse-buyer-tester, another project's secret", set()),
-    "tests/escrow/test_escrow_scheme.py": ("reads lighthouse-buyer-tester, another project's secret", set()),
-    "tests/escrow/test_escrow_with_correct_nonce.py": ("reads lighthouse-buyer-tester, another project's secret", set()),
-    "tests/escrow/test_with_tokencollector_domain.py": ("reads lighthouse-buyer-tester, another project's secret", set()),
-    "scripts/setup_secrets.py": (
-        "writes the karmacadabra-facilitator-* secrets of the extraction, which exist no more", set()),
+        "reads facilitator-test-buyer and -seller, which exist in no region",
+        {"facilitator-test-buyer", "facilitator-test-seller"}),
+    "tests/integration/test_glue_payment.py": (TEST_BUYER, {"facilitator-test-buyer"}),
+    "tests/integration/test_payment_stress.py": (TEST_BUYER, {"facilitator-test-buyer"}),
+    "tests/integration/test_quick_payment.py": (TEST_BUYER, {"facilitator-test-buyer"}),
+    "tests/integration/test_x402_integration.py": (TEST_BUYER, {"facilitator-test-buyer"}),
+    "tests/escrow/debug_authorize.py": (LIGHTHOUSE, set()),
+    "tests/escrow/debug_erc3009.py": (LIGHTHOUSE, set()),
+    "tests/escrow/deploy_operator.py": (LIGHTHOUSE, set()),
+    "tests/escrow/test_direct_authorize.py": (LIGHTHOUSE, set()),
+    "tests/escrow/test_escrow_scheme.py": (LIGHTHOUSE, set()),
+    "tests/escrow/test_escrow_with_correct_nonce.py": (LIGHTHOUSE, set()),
+    "tests/escrow/test_with_tokencollector_domain.py": (LIGHTHOUSE, set()),
+    "scripts/setup_secrets.py": (KARMACADABRA, {"facilitator-mainnet", "facilitator-testnet"}),
+    "scripts/split_secrets.py": (KARMACADABRA, {"facilitator-mainnet", "facilitator-testnet"}),
     "scripts/create_testnet_secret.py": (
-        "copies karmacadabra-facilitator-testnet, which exists no more", set()),
-    "scripts/split_secrets.py": (
-        "splits the karmacadabra-era combined secret, which exists no more", set()),
+        KARMACADABRA, {"facilitator-evm-private-key-testnet", "facilitator-mainnet", "facilitator-testnet"}),
 }
 
 
 def files():
     this = Path(__file__).resolve()
-    for top in SCANNED:
+    for top in SCANNED_DIRS:
         for path in sorted((REPO / top).rglob("*")):
             if (path.is_file() and path.suffix in SUFFIXES and "node_modules" not in path.parts
-                    and path.resolve() != this):
+                    and "target" not in path.parts and path.resolve() != this):
                 yield path
     yield from SCANNED_FILES
 
 
 def rel(path: Path) -> str:
     return path.relative_to(REPO).as_posix()
+
+
+def mentions_sm() -> set[str]:
+    return {rel(p) for p in files() if SM_TOKEN.search(p.read_text(encoding="utf-8", errors="replace"))}
+
+
+def unlisted_names(text: str, allowed: set) -> list[str]:
+    """Each facilitator-* name in the text that is not written out whole as one of `allowed`."""
+    found = []
+    for m in NAME_RUN.finditer(text):
+        name, after = m.group(0), text[m.end():m.end() + 12]
+        if name not in allowed or BUILDS.match(after):
+            found.append(text[max(0, m.start() - 10):m.end() + 12])
+    return found
 
 
 def load_params():
@@ -132,39 +162,59 @@ def load_params():
 
 
 class ScriptsReadSsm(unittest.TestCase):
-    def test_no_script_calls_secrets_manager_outside_the_exempt_list(self):
-        callers = {rel(p) for p in files() if SM_CALL.search(p.read_text(encoding="utf-8", errors="replace"))}
-        for name in sorted(callers - set(EXEMPT)):
+    def test_nothing_mentions_secrets_manager_outside_the_exempt_list(self):
+        for name in sorted(mentions_sm() - set(EXEMPT)):
             with self.subTest(file=name):
-                self.fail(f"{name} calls Secrets Manager: read the SSM copy (scripts/facilitator_params.py)")
+                self.fail(f"{name} mentions Secrets Manager: read the SSM copy (scripts/facilitator_params.py)")
 
     def test_every_exempt_file_still_needs_it(self):
-        callers = {rel(p) for p in files() if SM_CALL.search(p.read_text(encoding="utf-8", errors="replace"))}
-        for name in sorted(set(EXEMPT) - callers):
+        for name in sorted(set(EXEMPT) - mentions_sm()):
             with self.subTest(file=name):
-                self.fail(f"{name} no longer calls Secrets Manager: take it out of EXEMPT")
+                self.fail(f"{name} no longer mentions Secrets Manager: take it out of EXEMPT")
 
-    def test_an_exempt_file_names_no_live_secret_it_is_not_allowed(self):
+    def test_an_exempt_file_names_only_what_it_lists(self):
         for name, (reason, allowed) in sorted(EXEMPT.items()):
             if allowed is ANY_LIVE:
                 continue
             with self.subTest(file=name):
-                mentioned = set(FACILITATOR_NAME.findall((REPO / name).read_text(encoding="utf-8")))
-                self.assertEqual((mentioned & LIVE) - allowed, set(), reason)
+                self.assertEqual(allowed & LIVE, set(), f"{name} may not list a live secret")
+                text = (REPO / name).read_text(encoding="utf-8", errors="replace")
+                self.assertEqual(unlisted_names(text, allowed), [], reason)
 
-    def test_the_pattern_sees_every_way_of_calling(self):
+    def test_every_evasion_is_seen(self):
         for text in (
             'boto3.client("secretsmanager", region_name="us-east-2")',
-            "client = boto3.client('secretsmanager')",
-            "aws secretsmanager get-secret-value --secret-id x",
+            "aws --region us-east-2 secretsmanager get-secret-value --secret-id x",
+            "aws \\\n  secretsmanager get-secret-value --secret-id x",
+            "boto3.client(service_name='secretsmanager')",
+            "SERVICE = 'secretsmanager'\nboto3.Session().client(SERVICE)",
+            "import { SecretsManagerClient } from '@aws-sdk/client-secrets-manager'",
+            "const sm = new AWS.SecretsManager()",
+            "aws secretsmanager batch-get-secret-value --secret-id-list a b",
             '["aws", "secretsmanager", "get-secret-value"]',
-            'aws("secretsmanager", "update-secret", "--secret-id", s)',
+            "let client = aws_sdk_secretsmanager::Client::new(&config);",
+            "$value = (Get-SECSecretValue -SecretId x).SecretString",
         ):
             with self.subTest(text=text):
-                self.assertRegex(text, SM_CALL)
-        for text in ('"aws_secretsmanager_secret" "x"', "aws_vpc_endpoint.secretsmanager", 'client("ssm")'):
+                self.assertRegex(text, SM_TOKEN)
+        self.assertIn(".ps1", SUFFIXES)
+        for text in ('client("ssm")', "aws ssm get-parameter --name x", "per-second", "X-SECONDS"):
             with self.subTest(text=text):
-                self.assertNotRegex(text, SM_CALL)
+                self.assertNotRegex(text, SM_TOKEN)
+
+    def test_a_built_or_unlisted_name_is_seen(self):
+        allowed = {"facilitator-test-buyer"}
+        self.assertEqual(unlisted_names("SecretId='facilitator-test-buyer')", allowed), [])
+        for text in (
+            'SecretId=f"facilitator-{env}-private-key"',
+            'SecretId="facilitator-evm-" + env + "-private-key"',
+            "SecretId='facilitator-test-buyer'.replace('buyer', 'seller')" + ' or "facilitator-rpc-mainnet"',
+            'name = "facilitator-%s" % which',
+            'name="facilitator-${NET}"',
+            "'facilitator-test-buyer' + suffix",
+        ):
+            with self.subTest(text=text):
+                self.assertNotEqual(unlisted_names(text, allowed), [])
 
 
 class FacilitatorParams(unittest.TestCase):
@@ -262,6 +312,93 @@ class FacilitatorParams(unittest.TestCase):
         self.assertEqual(calls[1][1], {"Name": "/facilitator/evm-private-key/private_key", "Value": "v",
                                        "Type": "SecureString", "KeyId": "alias/facilitator-bazaar-admin-token",
                                        "Overwrite": True})
+
+
+class ValidateSecretsReadsWhatTheTaskReads(unittest.TestCase):
+    """validate_secrets.sh checks the wallet parameters the task definition names (secrets.tf),
+    field for field: a check of the whole-JSON copy beside a field says Valid about a key the
+    task no longer reads once only the field is rotated."""
+
+    PRODUCTION = REPO / "terraform" / "environments" / "production"
+    WALLETS = ("evm-", "solana-", "near-", "stellar-")
+
+    def task_reads(self) -> set[str]:
+        text = (self.PRODUCTION / "secrets.tf").read_text(encoding="utf-8")
+        found = set(re.findall(r'valueFrom\s*=\s*"\$\{local\.facilitator_parameter_arn_prefix\}(/[^"]+)"', text))
+        return {path for path in found if path[1:].startswith(self.WALLETS)}
+
+    def script_reads(self) -> set[str]:
+        text = (self.PRODUCTION / "validate_secrets.sh").read_text(encoding="utf-8")
+        arrays = {m.group(1): re.findall(r'"(facilitator-[a-z0-9-]+)"', m.group(2))
+                  for m in re.finditer(r"declare -a (\w+)=\((.*?)\)", text, re.S)}
+        reads = set()
+        for m in re.finditer(r'for secret_name in "\$\{(\w+)\[@\]\}"; do(.*?)\ndone', text, re.S):
+            fields = re.findall(r'read_param "\$secret_name"(?: (\w+))?\)', m.group(2))
+            for secret in arrays[m.group(1)]:
+                for field in fields:
+                    reads.add("/" + secret[len("facilitator-"):] + (f"/{field}" if field else ""))
+        return reads
+
+    def test_the_same_parameters(self):
+        task = self.task_reads()
+        self.assertGreaterEqual(len(task), 10)
+        self.assertEqual(self.script_reads(), task)
+
+
+class SwapScriptKeepsUrlsOutOfArgv(unittest.TestCase):
+    """The rpc-health swap writes the parameter and the Secrets Manager bundle, both holding URLs
+    with API keys: neither value may appear in any aws argv, where `ps` shows it."""
+
+    SCRIPT = REPO / ".claude" / "skills" / "rpc-health" / "scripts" / "swap_secret_rpc.py"
+    KEYED = "https://keyed.example/SECRET-API-KEY-1"
+    NEW = "https://new.example/SECRET-API-KEY-2"
+
+    def test_no_url_reaches_argv(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            state = tmp / "state.json"
+            state.write_text(json.dumps({
+                "param": self.KEYED,
+                "bundle": {"celo": self.KEYED, "base": "https://other.example/SECRET-API-KEY-3"},
+            }))
+            log = tmp / "calls"
+            stub = tmp / "aws"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"state_path, log_path = {str(state)!r}, {str(log)!r}\n"
+                "st = json.load(open(state_path))\n"
+                "args = sys.argv[1:]\n"
+                "def from_file(flag):\n"
+                "    v = args[args.index(flag) + 1]\n"
+                "    return open(v[7:]).read() if v.startswith('file://') else v\n"
+                "open(log_path, 'a').write(json.dumps(args) + '\\n')\n"
+                "if args[:2] == ['ssm', 'get-parameter']:\n"
+                "    print(st['param'])\n"
+                "elif args[:2] == ['ssm', 'put-parameter']:\n"
+                "    st['param'] = from_file('--value')\n"
+                "elif args[:2] == ['secretsmanager', 'get-secret-value']:\n"
+                "    print(json.dumps(st['bundle']))\n"
+                "elif args[:2] == ['secretsmanager', 'update-secret']:\n"
+                "    st['bundle'] = json.loads(from_file('--secret-string'))\n"
+                "json.dump(st, open(state_path, 'w'))\n",
+                encoding="utf-8",
+            )
+            stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+            env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}")
+            run = subprocess.run([sys.executable, str(self.SCRIPT), "--key", "celo", "--url", self.NEW],
+                                 capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            final = json.loads(state.read_text())
+            self.assertEqual(final["param"], self.NEW)
+            self.assertEqual(final["bundle"]["celo"], self.NEW)
+            self.assertEqual(final["bundle"]["base"], "https://other.example/SECRET-API-KEY-3")
+            argv = log.read_text()
+            self.assertIn("update-secret", argv)
+            self.assertIn("put-parameter", argv)
+            self.assertNotIn("SECRET-API-KEY", argv, "a URL with its key reached argv")
+            self.assertNotIn("SECRET-API-KEY", run.stdout + run.stderr, "a URL with its key was printed")
 
 
 if __name__ == "__main__":

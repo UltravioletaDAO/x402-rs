@@ -21,7 +21,8 @@
 #           rotating it costs nothing but a note that receipts before date X
 #           verify against the old address.
 #
-# The key is generated LOCALLY, into a file in /dev/shm only this user can read,
+# The key is generated LOCALLY, into a file only this user can read (in /dev/shm
+# where there is one),
 # and never leaves this machine except into SSM. It is not printed and never sits
 # in argv or a shell variable. The public address integrators check receipts
 # against is read from the running facilitator (below).
@@ -59,7 +60,7 @@ if aws ssm get-parameter --name "$PARAMETER" --region "$REGION" \
   echo "they will verify against the previous address), write the new key from a"
   echo "file only you can read, never in argv:"
   echo "  aws ssm put-parameter --overwrite --name ${PARAMETER} --type SecureString \\"
-  echo "    --key-id ${KMS_KEY} --value file:///dev/shm/dx402-key --region ${REGION}"
+  echo "    --key-id ${KMS_KEY} --value file://<a file only you can read> --region ${REGION}"
   exit 0
 fi
 
@@ -71,7 +72,9 @@ if ! command -v openssl >/dev/null 2>&1; then
   exit 1
 fi
 
-KEY_FILE="$(umask 077; mktemp -p /dev/shm dx402-key-XXXXXX)"
+# /dev/shm keeps the key off disk where it exists (Linux); macOS has none, so the temp dir.
+KEY_DIR=/dev/shm; [ -d "$KEY_DIR" ] || KEY_DIR="${TMPDIR:-/tmp}"
+KEY_FILE="$(umask 077; mktemp "${KEY_DIR%/}/dx402-key-XXXXXX")"
 trap 'shred -u "$KEY_FILE" 2>/dev/null || rm -f "$KEY_FILE"' EXIT
 { printf '0x'; openssl rand -hex 32 | tr -d '\n'; } > "$KEY_FILE"
 

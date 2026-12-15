@@ -6,12 +6,17 @@ named `facilitator-<name>` lives as the SecureString `/facilitator/<name>`, and 
 JSON secret also as `/facilitator/<name>/<field>`, encrypted with alias/facilitator-bazaar-admin-token.
 
 A value never leaves the calling process: nothing here prints it, logs it or puts it in argv.
-boto3 when it is installed; otherwise the AWS CLI, which takes a value to write from a file in
-/dev/shm that only this user can read and that is removed right after.
+boto3 when it is installed; otherwise the AWS CLI, which takes a value to write from a file
+only this user can read -- in /dev/shm where there is one (Linux), else the temp directory --
+removed right after.
 
     from facilitator_params import read, read_json, write
     key = read("facilitator-evm-mainnet-private-key", "private_key")
-    rpcs = read_json("facilitator-rpc-mainnet")
+    base_rpc = read("facilitator-rpc-mainnet", "base")
+
+Read the field the task reads. The whole-JSON copy beside the fields (`/facilitator/<name>`)
+was copied once and nothing keeps it current: /facilitator/rpc-mainnet already differs from
+the per-network parameters.
 """
 
 from __future__ import annotations

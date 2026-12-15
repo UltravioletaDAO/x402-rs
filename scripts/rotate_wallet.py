@@ -9,6 +9,9 @@ This script performs a complete facilitator wallet rotation:
 1. Generates a new wallet for the facilitator
 2. Displays the new address for manual funding
 3. Writes the new private key to SSM Parameter Store (/facilitator/evm-private-key)
+   WARNING: that is EVM_PRIVATE_KEY, the legacy fallback. The facilitator signs with
+   EVM_PRIVATE_KEY_MAINNET / _TESTNET when they are set (src/from_env.rs), and production
+   sets both, so this rotation does NOT change the signer production uses.
 4. Forces ECS redeployment to use the new wallet
 
 WARNING: The private key is NEVER displayed in output!

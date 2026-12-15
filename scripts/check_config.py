@@ -4,9 +4,11 @@ Check Facilitator Configuration and Wallet Balances
 Verifies that production facilitator is using correct mainnet wallet
 """
 
-import boto3
-import json
+import os
+
 from web3 import Web3
+
+from facilitator_params import read_json  # scripts/facilitator_params.py: SSM, decision 266
 
 print("=" * 80)
 print("FACILITATOR CONFIGURATION CHECK")
@@ -15,15 +17,12 @@ print("=" * 80)
 # Expected mainnet wallet
 EXPECTED_MAINNET_WALLET = "0x103040545AC5031A11E8C03dd11324C7333a13C7"
 
-# 1. Check AWS Secrets
-print("\n[1] AWS SECRETS MANAGER")
+# 1. Check the facilitator's key (SSM, /facilitator/evm-private-key)
+print("\n[1] SSM PARAMETER STORE")
 print("-" * 80)
 
-client = boto3.client('secretsmanager', region_name='us-east-2')
-
 try:
-    response = client.get_secret_value(SecretId='facilitator-evm-private-key')
-    config = json.loads(response['SecretString'])
+    config = read_json('facilitator-evm-private-key')
     facilitator_address = config['address']
     print(f"Facilitator Address: {facilitator_address}")
     print(f"Expected Address:    {EXPECTED_MAINNET_WALLET}")
@@ -106,23 +105,12 @@ if facilitator_address:
 print("\n[3] TEST WALLET ADDRESSES")
 print("-" * 80)
 
-try:
-    response = client.get_secret_value(SecretId='facilitator-test-buyer')
-    config = json.loads(response['SecretString'])
-    buyer_address = config['address']
-    print(f"Test Buyer:  {buyer_address}")
-except Exception as e:
-    print(f"Test Buyer:  ERROR - {e}")
-    buyer_address = None
-
-try:
-    response = client.get_secret_value(SecretId='facilitator-test-seller')
-    config = json.loads(response['SecretString'])
-    seller_address = config['address']
-    print(f"Test Seller: {seller_address}")
-except Exception as e:
-    print(f"Test Seller: ERROR - {e}")
-    seller_address = None
+# Public addresses, from the environment: the facilitator-test-buyer and -seller secrets
+# these were read from no longer exist.
+buyer_address = os.environ.get("TEST_BUYER_ADDRESS")
+seller_address = os.environ.get("TEST_SELLER_ADDRESS")
+print(f"Test Buyer:  {buyer_address or 'not set (TEST_BUYER_ADDRESS)'}")
+print(f"Test Seller: {seller_address or 'not set (TEST_SELLER_ADDRESS)'}")
 
 # 4. Check Test Wallet Balances on Base
 if buyer_address and seller_address:

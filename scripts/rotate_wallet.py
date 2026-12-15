@@ -8,7 +8,7 @@ SECURITY: Rotate the x402 facilitator hot wallet with zero downtime
 This script performs a complete facilitator wallet rotation:
 1. Generates a new wallet for the facilitator
 2. Displays the new address for manual funding
-3. Updates AWS Secrets Manager with the new private key
+3. Writes the new private key to SSM Parameter Store (/facilitator/evm-private-key)
 4. Forces ECS redeployment to use the new wallet
 
 WARNING: The private key is NEVER displayed in output!
@@ -35,6 +35,8 @@ from web3 import Web3
 from eth_account import Account
 import boto3
 from typing import Dict
+
+from facilitator_params import parameter_name, write as write_parameter  # scripts/facilitator_params.py
 
 
 def _temp_wallet_path() -> Path:
@@ -165,11 +167,12 @@ def display_funding_instructions(address: str):
     print(f"{Colors.WARNING}[!] IMPORTANT: Fund ALL networks before proceeding to deployment!{Colors.ENDC}\n")
 
 # ============================================================================
-# Step 3: Update AWS Secrets Manager
+# Step 3: Update SSM Parameter Store
 # ============================================================================
 
 def update_aws_secrets(private_key: str, address: str, dry_run: bool = True) -> bool:
-    """Update AWS Secrets Manager with new facilitator private key
+    """Write the new facilitator key to SSM: /facilitator/evm-private-key (the whole JSON)
+    and /facilitator/evm-private-key/private_key, the parameter the task reads (decision 266)
 
     Args:
         private_key: The new private key (NEVER logged!)
@@ -180,51 +183,34 @@ def update_aws_secrets(private_key: str, address: str, dry_run: bool = True) -> 
         True if successful, False otherwise
     """
     print(f"\n{Colors.HEADER}{'='*70}{Colors.ENDC}")
-    print(f"{Colors.HEADER}STEP 3: Update AWS Secrets Manager{Colors.ENDC}")
+    print(f"{Colors.HEADER}STEP 3: Update SSM Parameter Store{Colors.ENDC}")
     print(f"{Colors.HEADER}{'='*70}{Colors.ENDC}\n")
 
     if dry_run:
-        print(f"{Colors.WARNING}[DRY RUN] Would update AWS Secrets Manager:{Colors.ENDC}")
-        print(f"  Secret Name: {AWS_SECRET_NAME}")
+        print(f"{Colors.WARNING}[DRY RUN] Would update SSM Parameter Store:{Colors.ENDC}")
+        print(f"  Parameters: {parameter_name(AWS_SECRET_NAME)}, {parameter_name(AWS_SECRET_NAME, 'private_key')}")
         print(f"  Region: {AWS_REGION}")
         print(f"  New Address: {address}")
         print(f"\n{Colors.WARNING}[DRY RUN] No changes made.{Colors.ENDC}\n")
         return True
 
     try:
-        print(f"{Colors.OKBLUE}[*] Connecting to AWS Secrets Manager...{Colors.ENDC}")
-        client = boto3.client('secretsmanager', region_name=AWS_REGION)
-
-        # Prepare secret value
         secret_value = {
             "private_key": private_key,
             "address": address
         }
-
-        print(f"{Colors.OKBLUE}[*] Updating secret '{AWS_SECRET_NAME}'...{Colors.ENDC}")
-
-        try:
-            # Try to update existing secret
-            client.put_secret_value(
-                SecretId=AWS_SECRET_NAME,
-                SecretString=json.dumps(secret_value)
-            )
-            print(f"{Colors.OKGREEN}[OK] Secret updated successfully!{Colors.ENDC}\n")
-
-        except client.exceptions.ResourceNotFoundException:
-            # Secret doesn't exist, create it
-            print(f"{Colors.WARNING}[!] Secret not found, creating new secret...{Colors.ENDC}")
-            client.create_secret(
-                Name=AWS_SECRET_NAME,
-                Description="Karmacadabra x402 Facilitator Hot Wallet",
-                SecretString=json.dumps(secret_value)
-            )
-            print(f"{Colors.OKGREEN}[OK] Secret created successfully!{Colors.ENDC}\n")
-
+        # The field the task reads first, then the whole JSON beside it. Written in-process
+        # (scripts/facilitator_params.py): the key never reaches argv.
+        for field, value in (("private_key", private_key), (None, json.dumps(secret_value))):
+            name = parameter_name(AWS_SECRET_NAME, field)
+            print(f"{Colors.OKBLUE}[*] Writing {name}...{Colors.ENDC}")
+            version = write_parameter(AWS_SECRET_NAME, value, field, region=AWS_REGION)
+            print(f"{Colors.OKGREEN}[OK] {name} is at version {version}{Colors.ENDC}")
+        print()
         return True
 
     except Exception as e:
-        print(f"{Colors.FAIL}[X] Error updating AWS Secrets Manager: {e}{Colors.ENDC}\n")
+        print(f"{Colors.FAIL}[X] Error updating SSM: {type(e).__name__}{Colors.ENDC}\n")
         return False
 
 # ============================================================================
@@ -391,7 +377,7 @@ def main():
 
         # Update AWS
         if not update_aws_secrets(wallet['private_key'], wallet['address'], dry_run=False):
-            print(f"{Colors.FAIL}[X] Failed to update AWS Secrets Manager. Aborting.{Colors.ENDC}\n")
+            print(f"{Colors.FAIL}[X] Failed to update SSM. Aborting.{Colors.ENDC}\n")
             return
 
         # Redeploy

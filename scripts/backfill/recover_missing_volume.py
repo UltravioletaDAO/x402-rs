@@ -34,7 +34,7 @@ TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523
 # Public endpoints answered 403 for most receipts on the first run: 27 of 37
 # rows came back "unreadable" and it looked like the data was gone. It was not
 # — the endpoint was refusing us. That is why this now prefers the facilitator's
-# own premium RPCs from AWS Secrets Manager (`facilitator-rpc-mainnet`), the
+# own premium RPCs from SSM (`/facilitator/rpc-mainnet/<network>`), the
 # same ones the service settles with.
 #
 # The URLs carry API keys. They are read into memory and never printed, never
@@ -52,7 +52,7 @@ PUBLIC_FALLBACK = {
 
 
 def load_rpcs():
-    """Premium endpoints from Secrets Manager, falling back to public ones.
+    """Premium endpoints from SSM (/facilitator/rpc-mainnet/<network>), falling back to public ones.
 
     A network with no endpoint at all is reported as such, never guessed at.
     """
@@ -60,22 +60,23 @@ def load_rpcs():
     try:
         import subprocess
         out = subprocess.run(
-            ["aws", "secretsmanager", "get-secret-value",
-             "--secret-id", "facilitator-rpc-mainnet",
-             "--region", "us-east-2", "--query", "SecretString", "--output", "text"],
+            # The per-network parameters the task reads, not the whole-bundle copy beside them.
+            ["aws", "ssm", "get-parameters-by-path", "--path", "/facilitator/rpc-mainnet/",
+             "--with-decryption", "--region", "us-east-2",
+             "--query", "Parameters[].[Name,Value]", "--output", "json"],
             capture_output=True, text=True, timeout=60,
         )
         if out.returncode == 0:
-            secret = json.loads(out.stdout)
+            secret = {name.rsplit("/", 1)[-1]: value for name, value in json.loads(out.stdout)}
             for net, url in secret.items():
                 if isinstance(url, str) and url.startswith("http"):
                     rpcs[net] = url
             print(f"RPC premium cargados para: {sorted(secret.keys())}")
         else:
-            print("AVISO: no se pudo leer el secreto; se usan endpoints publicos",
+            print("AVISO: no se pudo leer /facilitator/rpc-mainnet/; se usan endpoints publicos",
                   file=sys.stderr)
     except Exception as exc:  # noqa: BLE001
-        print(f"AVISO: Secrets Manager no disponible ({type(exc).__name__}); "
+        print(f"AVISO: SSM no disponible ({type(exc).__name__}); "
               f"se usan endpoints publicos", file=sys.stderr)
     return rpcs
 

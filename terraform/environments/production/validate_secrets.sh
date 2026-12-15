@@ -2,8 +2,9 @@
 # ============================================================================
 # Secrets Validation Script
 # ============================================================================
-# This script validates that all required secrets exist in AWS Secrets Manager
-# and have the correct structure before deploying infrastructure changes.
+# This script validates that the facilitator's secrets exist in SSM Parameter Store
+# (/facilitator/<name without "facilitator-">, the copies the task reads since
+# decision 266) and have the correct structure before deploying infrastructure changes.
 #
 # Usage:
 #   ./validate_secrets.sh [--region us-east-2]
@@ -44,6 +45,27 @@ info() {
     echo -e "${BLUE}ℹ $1${NC}"
 }
 
+# facilitator-<name> -> /facilitator/<name>
+param_name() {
+    echo "/facilitator/${1#facilitator-}"
+}
+
+# An RPC bundle as one JSON object, from its per-network parameters -- the ones the task
+# reads (/facilitator/rpc-mainnet/<network>), not the whole-bundle copy beside them.
+read_rpc_bundle() {
+    local found
+    found=$(aws ssm get-parameters-by-path --path "$(param_name "$1")/" --with-decryption \
+        --region "$REGION" --query 'Parameters[].{k:Name,v:Value}' --output json 2> /dev/null) || return 1
+    echo "$found" | jq -e 'length > 0' > /dev/null || return 1
+    echo "$found" | jq 'map({key: (.k | split("/") | last), value: .v}) | from_entries'
+}
+
+# The value of a facilitator secret, from its SSM copy; fails when there is none.
+read_param() {
+    aws ssm get-parameter --name "$(param_name "$1")" --with-decryption \
+        --region "$REGION" --query 'Parameter.Value' --output text 2> /dev/null
+}
+
 # Check if AWS CLI is installed
 if ! command -v aws &> /dev/null; then
     error "AWS CLI not installed. Install it first."
@@ -76,8 +98,7 @@ declare -a evm_secrets=(
 )
 
 for secret_name in "${evm_secrets[@]}"; do
-    if aws secretsmanager describe-secret --secret-id "$secret_name" --region "$REGION" &> /dev/null; then
-        secret_value=$(aws secretsmanager get-secret-value --secret-id "$secret_name" --region "$REGION" --query 'SecretString' --output text)
+    if secret_value=$(read_param "$secret_name"); then
 
         if echo "$secret_value" | jq -e '.private_key' > /dev/null 2>&1; then
             private_key=$(echo "$secret_value" | jq -r '.private_key')
@@ -91,7 +112,7 @@ for secret_name in "${evm_secrets[@]}"; do
             error "$secret_name: Missing 'private_key' field in JSON"
         fi
     else
-        error "$secret_name: Secret not found"
+        error "$secret_name: $(param_name "$secret_name") not found in SSM"
     fi
 done
 
@@ -105,8 +126,7 @@ declare -a solana_secrets=(
 )
 
 for secret_name in "${solana_secrets[@]}"; do
-    if aws secretsmanager describe-secret --secret-id "$secret_name" --region "$REGION" &> /dev/null; then
-        secret_value=$(aws secretsmanager get-secret-value --secret-id "$secret_name" --region "$REGION" --query 'SecretString' --output text)
+    if secret_value=$(read_param "$secret_name"); then
 
         if echo "$secret_value" | jq -e '.private_key' > /dev/null 2>&1; then
             private_key=$(echo "$secret_value" | jq -r '.private_key')
@@ -116,7 +136,7 @@ for secret_name in "${solana_secrets[@]}"; do
             error "$secret_name: Missing 'private_key' field in JSON"
         fi
     else
-        error "$secret_name: Secret not found"
+        error "$secret_name: $(param_name "$secret_name") not found in SSM"
     fi
 done
 
@@ -129,8 +149,7 @@ declare -a near_secrets=(
 )
 
 for secret_name in "${near_secrets[@]}"; do
-    if aws secretsmanager describe-secret --secret-id "$secret_name" --region "$REGION" &> /dev/null; then
-        secret_value=$(aws secretsmanager get-secret-value --secret-id "$secret_name" --region "$REGION" --query 'SecretString' --output text)
+    if secret_value=$(read_param "$secret_name"); then
 
         has_private_key=$(echo "$secret_value" | jq -e '.private_key' > /dev/null 2>&1 && echo "yes" || echo "no")
         has_account_id=$(echo "$secret_value" | jq -e '.account_id' > /dev/null 2>&1 && echo "yes" || echo "no")
@@ -149,7 +168,7 @@ for secret_name in "${near_secrets[@]}"; do
             fi
         fi
     else
-        error "$secret_name: Secret not found"
+        error "$secret_name: $(param_name "$secret_name") not found in SSM"
     fi
 done
 
@@ -162,8 +181,7 @@ declare -a stellar_secrets=(
 )
 
 for secret_name in "${stellar_secrets[@]}"; do
-    if aws secretsmanager describe-secret --secret-id "$secret_name" --region "$REGION" &> /dev/null; then
-        secret_value=$(aws secretsmanager get-secret-value --secret-id "$secret_name" --region "$REGION" --query 'SecretString' --output text)
+    if secret_value=$(read_param "$secret_name"); then
 
         if [[ $secret_value == S* ]]; then
             # User is always on stream — never print any portion of the key.
@@ -172,7 +190,7 @@ for secret_name in "${stellar_secrets[@]}"; do
             error "$secret_name: Invalid format (Stellar secret keys must start with 'S')"
         fi
     else
-        error "$secret_name: Secret not found"
+        error "$secret_name: $(param_name "$secret_name") not found in SSM"
     fi
 done
 
@@ -187,11 +205,10 @@ echo ""
 
 # Mainnet RPCs
 secret_name="facilitator-rpc-mainnet"
-if aws secretsmanager describe-secret --secret-id "$secret_name" --region "$REGION" &> /dev/null; then
-    secret_value=$(aws secretsmanager get-secret-value --secret-id "$secret_name" --region "$REGION" --query 'SecretString' --output text)
+if secret_value=$(read_rpc_bundle "$secret_name"); then
 
     # Expected networks in mainnet RPC secret
-    expected_networks=("base" "avalanche" "polygon" "optimism" "celo" "hyperevm" "ethereum" "arbitrum" "unichain" "solana" "near")
+    expected_networks=("base" "avalanche" "polygon" "optimism" "celo" "hyperevm" "ethereum" "arbitrum" "unichain" "robinhood" "solana" "near")
 
     network_count=$(echo "$secret_value" | jq 'keys | length')
     networks=$(echo "$secret_value" | jq -r 'keys | join(", ")')
@@ -211,15 +228,14 @@ if aws secretsmanager describe-secret --secret-id "$secret_name" --region "$REGI
         fi
     done
 else
-    error "$secret_name: Secret not found"
+    error "$secret_name: no parameter under $(param_name "$secret_name")/ in SSM"
 fi
 
 echo ""
 
 # Testnet RPCs
 secret_name="facilitator-rpc-testnet"
-if aws secretsmanager describe-secret --secret-id "$secret_name" --region "$REGION" &> /dev/null; then
-    secret_value=$(aws secretsmanager get-secret-value --secret-id "$secret_name" --region "$REGION" --query 'SecretString' --output text)
+if secret_value=$(read_rpc_bundle "$secret_name"); then
 
     network_count=$(echo "$secret_value" | jq 'keys | length')
     networks=$(echo "$secret_value" | jq -r 'keys | join(", ")')
@@ -234,7 +250,7 @@ if aws secretsmanager describe-secret --secret-id "$secret_name" --region "$REGI
         success "  - $network: $short_url"
     done
 else
-    error "$secret_name: Secret not found"
+    error "$secret_name: $(param_name "$secret_name") not found in SSM"
 fi
 
 echo ""

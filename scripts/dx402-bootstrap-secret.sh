@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Create the DX402 receipt-signing key in AWS Secrets Manager.
+# Create the DX402 receipt-signing key in SSM Parameter Store, as the SecureString
+# /facilitator/dx402-signing-key/private_key the task reads (decision 266).
 #
 # Run this ONCE, before setting enable_dx402 = true in terraform.tfvars. The
 # bucket, table and IAM policies exist regardless; this is the last missing
@@ -20,17 +21,19 @@
 #           rotating it costs nothing but a note that receipts before date X
 #           verify against the old address.
 #
-# The key is generated LOCALLY and never leaves this machine except into Secrets
-# Manager. It is not printed. Only the derived public address is shown, which is
-# what integrators check receipts against.
+# The key is generated LOCALLY, into a file in /dev/shm only this user can read,
+# and never leaves this machine except into SSM. It is not printed and never sits
+# in argv or a shell variable. The public address integrators check receipts
+# against is read from the running facilitator (below).
 
 set -euo pipefail
 
-SECRET_NAME="facilitator-dx402-signing-key"
+PARAMETER="/facilitator/dx402-signing-key/private_key"
+KMS_KEY="alias/facilitator-bazaar-admin-token"
 REGION="${AWS_REGION:-us-east-2}"
 
 echo "==> DX402 receipt-signing key bootstrap"
-echo "    secret : ${SECRET_NAME}"
+echo "    parameter : ${PARAMETER}"
 echo "    region : ${REGION}"
 echo
 
@@ -48,14 +51,15 @@ fi
 # Refuse to clobber. Overwriting this key silently invalidates every receipt
 # already issued -- they would still verify, but against an address nobody
 # publishes any more.
-if aws secretsmanager describe-secret \
-  --secret-id "$SECRET_NAME" --region "$REGION" >/dev/null 2>&1; then
-  echo "Secret ${SECRET_NAME} already exists. Nothing to do."
+if aws ssm get-parameter --name "$PARAMETER" --region "$REGION" \
+  --query Parameter.Name --output text >/dev/null 2>&1; then
+  echo "Parameter ${PARAMETER} already exists. Nothing to do."
   echo
   echo "To ROTATE it deliberately (this does not invalidate old receipts, but"
-  echo "they will verify against the previous address):"
-  echo "  aws secretsmanager put-secret-value --secret-id ${SECRET_NAME} \\"
-  echo "    --region ${REGION} --secret-string '{\"private_key\":\"0x...\"}'"
+  echo "they will verify against the previous address), write the new key from a"
+  echo "file only you can read, never in argv:"
+  echo "  aws ssm put-parameter --overwrite --name ${PARAMETER} --type SecureString \\"
+  echo "    --key-id ${KMS_KEY} --value file:///dev/shm/dx402-key --region ${REGION}"
   exit 0
 fi
 
@@ -67,15 +71,19 @@ if ! command -v openssl >/dev/null 2>&1; then
   exit 1
 fi
 
-PRIVATE_KEY="0x$(openssl rand -hex 32)"
+KEY_FILE="$(umask 077; mktemp -p /dev/shm dx402-key-XXXXXX)"
+trap 'shred -u "$KEY_FILE" 2>/dev/null || rm -f "$KEY_FILE"' EXIT
+{ printf '0x'; openssl rand -hex 32 | tr -d '\n'; } > "$KEY_FILE"
 
-echo "==> Creating secret..."
-aws secretsmanager create-secret \
-  --name "$SECRET_NAME" \
+echo "==> Creating parameter..."
+aws ssm put-parameter \
+  --name "$PARAMETER" \
+  --type SecureString \
+  --key-id "$KMS_KEY" \
   --description "DX402 EIP-712 evidence receipt signing key. Attestations only - holds no funds, needs no gas." \
-  --secret-string "{\"private_key\":\"${PRIVATE_KEY}\"}" \
+  --value "file://${KEY_FILE}" \
   --region "$REGION" \
-  --output text --query 'ARN'
+  --output text --query 'Version'
 
 echo
 echo "==> Done."

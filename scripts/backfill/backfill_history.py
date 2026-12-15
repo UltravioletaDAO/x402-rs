@@ -83,7 +83,7 @@ ALL_CHAINS = ",".join(SOURCES)
 
 
 def api_key():
-    """Read the key from the environment, else from Secrets Manager.
+    """Read the key from the environment, else from SSM (/facilitator/etherscan-api-key).
 
     Never hardcoded, never logged, never written to disk. It is a read-only
     free-tier key, but the habit matters more than this particular key: an RPC
@@ -92,13 +92,13 @@ def api_key():
     if os.environ.get("ETHERSCAN_API_KEY"):
         return os.environ["ETHERSCAN_API_KEY"]
     out = subprocess.run(
-        ["aws", "secretsmanager", "get-secret-value",
-         "--secret-id", "facilitator-etherscan-api-key",
-         "--region", "us-east-2", "--query", "SecretString", "--output", "text"],
+        ["aws", "ssm", "get-parameter", "--name", "/facilitator/etherscan-api-key",
+         "--with-decryption", "--region", "us-east-2",
+         "--query", "Parameter.Value", "--output", "text"],
         capture_output=True, text=True, timeout=60,
     )
     if out.returncode != 0:
-        sys.exit("ERROR: no hay ETHERSCAN_API_KEY ni secreto accesible")
+        sys.exit("ERROR: no hay ETHERSCAN_API_KEY ni parametro /facilitator/etherscan-api-key accesible")
     return out.stdout.strip()
 
 

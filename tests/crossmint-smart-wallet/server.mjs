@@ -8,7 +8,7 @@
  *
  * RPC resolution order:
  *   1. RPC_URL env var (from .env or shell)
- *   2. AWS Secrets Manager: facilitator-rpc-mainnet -> solana key
+ *   2. SSM: /facilitator/rpc-mainnet/solana
  *   3. Public endpoint (fallback, rate-limited)
  *
  * Usage:  node server.mjs [--payto <solana-pubkey>]
@@ -20,7 +20,7 @@ import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { getAssociatedTokenAddress } from "@solana/spl-token";
 
 /**
- * Resolve Solana RPC URL. Prefers AWS Secrets Manager over public endpoint.
+ * Resolve Solana RPC URL. Prefers the SSM parameter over public endpoint.
  * Never logs the actual URL to avoid leaking API keys in streams/CI.
  */
 function resolveRpcUrl() {
@@ -33,16 +33,15 @@ function resolveRpcUrl() {
     return envUrl;
   }
 
-  // Try AWS Secrets Manager
+  // Try SSM, where the facilitator's premium RPCs live (decision 266)
   try {
     const raw = execSync(
-      'aws secretsmanager get-secret-value --secret-id facilitator-rpc-mainnet --region us-east-2 --query SecretString --output text',
+      'aws ssm get-parameter --name /facilitator/rpc-mainnet/solana --with-decryption --region us-east-2 --query Parameter.Value --output text',
       { encoding: "utf8", timeout: 10_000, stdio: ["pipe", "pipe", "pipe"] }
     ).trim();
-    const secrets = JSON.parse(raw);
-    if (secrets.solana) {
-      console.log("[rpc] Using premium RPC from AWS Secrets Manager");
-      return secrets.solana;
+    if (raw.startsWith("https://")) {
+      console.log("[rpc] Using premium RPC from SSM (/facilitator/rpc-mainnet/solana)");
+      return raw;
     }
   } catch {
     // AWS CLI not available or no credentials — fall through

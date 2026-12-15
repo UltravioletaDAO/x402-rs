@@ -530,11 +530,54 @@ mod tests {
             .map(|a| a.name())
             .collect();
         assert_eq!(keys, names);
+
+        // The names both sides share: the alarms must read the series this module writes.
+        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let tf_flat = flat(tf);
         assert!(
-            tf.contains("\"Alarm\" = \"heartbeat\"") || tf.contains("Alarm = \"heartbeat\""),
-            "the heartbeat has its own alarm"
+            tf_flat.contains(&format!("alarm_metrics_namespace = \"{NAMESPACE}\"")),
+            "local.alarm_metrics_namespace must be {NAMESPACE}"
         );
-        assert!(tf.contains(&format!("\"{NAMESPACE}\"")));
-        assert!(tf.contains(&format!("\"{METRIC}\"")));
+        assert!(
+            tf_flat.contains(&format!("alarm_metrics_metric = \"{METRIC}\"")),
+            "local.alarm_metrics_metric must be {METRIC}"
+        );
+        let alarm = |name: &str| {
+            let open = format!("resource \"aws_cloudwatch_metric_alarm\" \"{name}\" {{");
+            let start = tf.find(&open).unwrap_or_else(|| panic!("no alarm {name}"));
+            let body = &tf[start..];
+            flat(&body[..body.find("\n}\n").expect("the resource closes")])
+        };
+        let published = alarm("published");
+        let heartbeat = alarm("alarm_heartbeat_missing");
+        for (which, body, dimension) in [
+            ("published", &published, "each.key".to_string()),
+            (
+                "alarm_heartbeat_missing",
+                &heartbeat,
+                format!("\"{}\"", Alarm::Heartbeat.name()),
+            ),
+        ] {
+            for line in [
+                "namespace = local.alarm_metrics_namespace".to_string(),
+                "metric_name = local.alarm_metrics_metric".to_string(),
+                format!("dimensions = {{ {DIMENSION} = {dimension} }}"),
+                "statistic = \"Sum\"".to_string(),
+            ] {
+                assert!(body.contains(&line), "{which} must say `{line}`");
+            }
+        }
+
+        // Every task publishes at least two heartbeats in each period the alarm reads.
+        let period: u64 = heartbeat
+            .split("period = ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .expect("alarm_heartbeat_missing has a literal period");
+        assert!(
+            period >= 2 * HEARTBEAT_EVERY.as_secs(),
+            "a {period} s period sees fewer than two heartbeats every {HEARTBEAT_EVERY:?}"
+        );
     }
 }

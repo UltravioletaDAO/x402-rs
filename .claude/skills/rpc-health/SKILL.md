@@ -103,8 +103,10 @@ page or the balances Lambda pointed at the dead endpoint:
 
 Testnet RPCs live in `facilitator-rpc-testnet`.
 
-`scripts/swap_secret_rpc.py` does rows 1 and 1b. It writes the SSM parameter
-of row 1 from a file in `/dev/shm` (never the URL in argv) and reads it back.
+`scripts/swap_secret_rpc.py` does rows 1 and 1b. A URL that carries a key goes
+on stdin, from a file only you can read (`swap_secret_rpc.py --key celo <
+/dev/shm/rpc-url`); `--url` is for public ones. It writes the SSM parameter of
+row 1 through a file in `/dev/shm` (never the URL in argv) and reads it back.
 While the `facilitator-rpc-mainnet` secret still exists it also updates that
 key there, read-modify-write: `update-secret --secret-string` replaces the
 entire JSON document, so the other ~12 RPC URLs are checked to survive. Once

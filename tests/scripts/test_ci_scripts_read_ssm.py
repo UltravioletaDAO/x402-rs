@@ -29,22 +29,24 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-SCANNED_DIRS = ["scripts", "tests", ".claude/skills", "lambda", "src", "crates"]
-SCANNED_FILES = [REPO / "Cargo.toml"] + sorted((REPO / "terraform" / "environments" / "production").glob("*.sh"))
-SUFFIXES = {".py", ".sh", ".bash", ".mjs", ".cjs", ".js", ".ts", ".rs", ".toml",
-            ".ps1", ".psm1", ".bat", ".cmd"}
-# Not scanned: prose (.md), fixtures (.json), Terraform (.tf) and the workflows. Terraform's
-# Secrets Manager references are the last cut of the move, held by the plan and the drift gate;
-# no workflow reads a secret.
+# Every tracked file that is code: by suffix, or a script without one (a shebang), or a build
+# file. Not prose (.md), data (.json), Terraform (.tf, .hcl) or the workflows (.yml): Terraform's
+# Secrets Manager references are the last cut of the move, held by the plan and the drift gate,
+# and no workflow reads a secret.
+SUFFIXES = {".py", ".sh", ".bash", ".zsh", ".mjs", ".cjs", ".js", ".ts", ".tsx", ".rs", ".toml",
+            ".ps1", ".psm1", ".bat", ".cmd", ".rb", ".go"}
+BUILD_FILES = {"Dockerfile", "justfile", "Makefile"}
 
 # Any mention of the service in code, not only the call shapes seen so far: every SDK and the
 # CLI spell it so (secretsmanager, SecretsManager, aws_sdk_secretsmanager,
 # @aws-sdk/client-secrets-manager), and AWS Tools for PowerShell names its cmdlets
 # Verb-SEC<Noun> (Get-SECSecretValue). A mention is enough to be listed: EXEMPT says why.
-SM_TOKEN = re.compile(r"(?i:secrets-?manager)|\b[A-Z][a-z]+-SEC[A-Z][A-Za-z]*\b")
+PS_VERBS = ("add|cancel|clear|copy|find|get|invoke|move|new|put|read|register|remove|reset|"
+            "restore|rotate|set|start|stop|test|unregister|update|write")
+SM_TOKEN = re.compile(rf"(?i:secrets-?manager|\b(?:{PS_VERBS})-sec[a-z]+\b)")
 NAME_RUN = re.compile(r"facilitator-[a-z0-9-]*")
 # After a name, the start of something that builds one: a format field, a variable, a concat.
-BUILDS = re.compile(r"""[{$%]|['"]?\s*(?:\+|\.format\b|\bf['"])""")
+BUILDS = re.compile(r"""[{$%]|['"]?\s*(?:\+|\.\s*(?:format|replace|join|sub|strip|lower|upper)\b|\bf['"])""")
 
 # The facilitator's secrets still in Secrets Manager (2026-12-15), the copies of which the task
 # reads from SSM.
@@ -81,22 +83,31 @@ LIVE = {
     "facilitator-testnet-solana-keypair",
 }
 
-# A file that reads live facilitator secrets on purpose until the change its reason names.
+# A file that compares every live secret with its copy until the change its reason names.
 ANY_LIVE = None
+
+
+class Live(frozenset):
+    """Names a file reads in Secrets Manager on purpose, live ones included, until the change its
+    reason names: those and no other, each written out whole."""
+
 TEST_BUYER = "reads facilitator-test-buyer, which exists in no region"
 LIGHTHOUSE = "reads lighthouse-buyer-tester, another project's secret"
 KARMACADABRA = "handles the karmacadabra-facilitator-* secrets of the extraction, which exist no more"
 # File -> (why it may mention Secrets Manager, the facilitator-* names it may write). Every
-# facilitator-* name in a file with a set is one of those, written out whole: none of them live,
-# none built from parts.
+# facilitator-* name in a file with a set is one of those, written out whole, none built from
+# parts; a plain set holds no live name (another project's secret, or one that exists no more),
+# a Live set may.
 EXEMPT: dict[str, tuple[str, object]] = {
     "scripts/verificar_ssm_igual.py": (
         "compares each secret with its SSM copy; retired with the Terraform cut", ANY_LIVE),
     "tests/scripts/test_verificar_ssm_igual.py": ("the test of the above", ANY_LIVE),
     "lambda/balances/handler.py": (
-        "the balances Lambda reads facilitator-rpc-mainnet until it is moved to SSM", ANY_LIVE),
+        "the balances Lambda reads facilitator-rpc-mainnet until it is moved to SSM",
+        Live({"facilitator-rpc-mainnet"})),
     ".claude/skills/rpc-health/scripts/swap_secret_rpc.py": (
-        "keeps the RPC bundle the balances Lambda reads in step, until the Lambda reads SSM", ANY_LIVE),
+        "keeps the RPC bundle the balances Lambda reads in step, until the Lambda reads SSM",
+        Live({"facilitator-rpc-mainnet", "facilitator-rpc-testnet", "facilitator-bazaar-admin-token"})),
     "Cargo.toml": ("aws-sdk-secretsmanager, for src/ip_allowlist.rs until it reads SSM", set()),
     "src/ip_allowlist.rs": ("reads uvd/allowlist/home from Secrets Manager until it reads SSM", set()),
     "src/main.rs": ("starts the IP allowlist above", set()),
@@ -126,14 +137,31 @@ EXEMPT: dict[str, tuple[str, object]] = {
 }
 
 
+def tracked() -> list[Path]:
+    try:
+        out = subprocess.run(["git", "ls-files", "-z"], cwd=REPO, capture_output=True, check=True)
+        return [REPO / p for p in out.stdout.decode().split("\0") if p]
+    except (OSError, subprocess.CalledProcessError):
+        return [p for p in REPO.rglob("*") if ".git" not in p.parts and "target" not in p.parts]
+
+
+def is_code(path: Path) -> bool:
+    if path.suffix in SUFFIXES or path.name in BUILD_FILES:
+        return True
+    if path.suffix:
+        return False
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(2) == b"#!"
+    except OSError:
+        return False
+
+
 def files():
     this = Path(__file__).resolve()
-    for top in SCANNED_DIRS:
-        for path in sorted((REPO / top).rglob("*")):
-            if (path.is_file() and path.suffix in SUFFIXES and "node_modules" not in path.parts
-                    and "target" not in path.parts and path.resolve() != this):
-                yield path
-    yield from SCANNED_FILES
+    for path in tracked():
+        if path.is_file() and "node_modules" not in path.parts and path.resolve() != this and is_code(path):
+            yield path
 
 
 def rel(path: Path) -> str:
@@ -177,9 +205,14 @@ class ScriptsReadSsm(unittest.TestCase):
             if allowed is ANY_LIVE:
                 continue
             with self.subTest(file=name):
-                self.assertEqual(allowed & LIVE, set(), f"{name} may not list a live secret")
+                if not isinstance(allowed, Live):
+                    self.assertEqual(allowed & LIVE, set(), f"{name} may not list a live secret")
                 text = (REPO / name).read_text(encoding="utf-8", errors="replace")
-                self.assertEqual(unlisted_names(text, allowed), [], reason)
+                self.assertEqual(unlisted_names(text, set(allowed)), [], reason)
+
+    def test_only_the_comparison_reads_any_live_secret(self):
+        self.assertEqual({n for n, (_, allowed) in EXEMPT.items() if allowed is ANY_LIVE},
+                         {"scripts/verificar_ssm_igual.py", "tests/scripts/test_verificar_ssm_igual.py"})
 
     def test_every_evasion_is_seen(self):
         for text in (
@@ -194,10 +227,17 @@ class ScriptsReadSsm(unittest.TestCase):
             '["aws", "secretsmanager", "get-secret-value"]',
             "let client = aws_sdk_secretsmanager::Client::new(&config);",
             "$value = (Get-SECSecretValue -SecretId x).SecretString",
+            "$value = (get-secsecretvalue -SecretId x).SecretString",
         ):
             with self.subTest(text=text):
                 self.assertRegex(text, SM_TOKEN)
         self.assertIn(".ps1", SUFFIXES)
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "rotate"
+            script.write_text("#!/bin/sh\naws secretsmanager get-secret-value --secret-id x\n")
+            self.assertTrue(is_code(script), "a script without a suffix is scanned by its shebang")
+        self.assertTrue(any(p.parts[len(REPO.parts)] == "paybox-plugin" for p in files()),
+                        "every tracked code directory is scanned, not a fixed list")
         for text in ('client("ssm")', "aws ssm get-parameter --name x", "per-second", "X-SECONDS"):
             with self.subTest(text=text):
                 self.assertNotRegex(text, SM_TOKEN)
@@ -212,6 +252,8 @@ class ScriptsReadSsm(unittest.TestCase):
             'name = "facilitator-%s" % which',
             'name="facilitator-${NET}"',
             "'facilitator-test-buyer' + suffix",
+            "'facilitator-test-buyer'.replace('test-buyer', 'evm-private-key')",
+            'PREFIX = "facilitator-"',
         ):
             with self.subTest(text=text):
                 self.assertNotEqual(unlisted_names(text, allowed), [])
@@ -320,7 +362,7 @@ class ValidateSecretsReadsWhatTheTaskReads(unittest.TestCase):
     task no longer reads once only the field is rotated."""
 
     PRODUCTION = REPO / "terraform" / "environments" / "production"
-    WALLETS = ("evm-", "solana-", "near-", "stellar-")
+    WALLETS = ("evm-", "solana-", "near-", "stellar-", "sui-", "algorand-")
 
     def task_reads(self) -> set[str]:
         text = (self.PRODUCTION / "secrets.tf").read_text(encoding="utf-8")
@@ -341,8 +383,48 @@ class ValidateSecretsReadsWhatTheTaskReads(unittest.TestCase):
 
     def test_the_same_parameters(self):
         task = self.task_reads()
-        self.assertGreaterEqual(len(task), 10)
+        self.assertGreaterEqual(len(task), 16)
         self.assertEqual(self.script_reads(), task)
+
+    def test_the_script_asks_ssm_for_those_parameters(self):
+        """The script itself, against a stub `aws`: the names it asks SSM for, not the ones a
+        reading of its text predicts."""
+        import json
+        wallets = {f"/facilitator{p}" for p in self.task_reads()}
+        values = {}
+        for name in wallets:
+            last = name.rsplit("/", 1)[-1]
+            values[name] = ("uvd-facilitator.near" if last == "account_id"
+                            else " ".join(["word"] * 25) if "algorand" in name
+                            else "SB" + "A" * 54 if "stellar" in name else "set")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            log = tmp / "asked"
+            stub = tmp / "aws"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"values = json.loads({json.dumps(json.dumps(values))})\n"
+                "args = sys.argv[1:]\n"
+                f"log = open({str(log)!r}, 'a')\n"
+                "if args[:2] == ['ssm', 'get-parameter']:\n"
+                "    name = args[args.index('--name') + 1]\n"
+                "    log.write(name + '\\n')\n"
+                "    if name not in values:\n"
+                "        sys.exit(254)\n"
+                "    print(values[name])\n"
+                "elif args[:2] == ['ssm', 'get-parameters-by-path']:\n"
+                "    path = args[args.index('--path') + 1]\n"
+                "    print(json.dumps([{'k': path + 'base', 'v': 'https://rpc.example/x'}]))\n",
+                encoding="utf-8",
+            )
+            stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+            env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}")
+            run = subprocess.run(["bash", str(self.PRODUCTION / "validate_secrets.sh")], capture_output=True,
+                                 text=True, env=env, timeout=120)
+            asked = set(log.read_text().split())
+        self.assertEqual(run.returncode, 0, run.stdout[-2000:] + run.stderr[-2000:])
+        self.assertEqual(asked, wallets, "it asks for exactly the wallet parameters the task reads")
 
 
 class SwapScriptKeepsUrlsOutOfArgv(unittest.TestCase):
@@ -386,9 +468,15 @@ class SwapScriptKeepsUrlsOutOfArgv(unittest.TestCase):
                 encoding="utf-8",
             )
             stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
-            env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}")
-            run = subprocess.run([sys.executable, str(self.SCRIPT), "--key", "celo", "--url", self.NEW],
+            env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}", TMPDIR=str(tmp))
+            shm = Path("/dev/shm")
+            before = set(shm.glob("rpc-*")) if shm.is_dir() else set()
+            # The URL with its key on stdin, so it is in no argv, this script's own included.
+            run = subprocess.run([sys.executable, str(self.SCRIPT), "--key", "celo"], input=self.NEW + "\n",
                                  capture_output=True, text=True, env=env, timeout=60)
+            after = set(shm.glob("rpc-*")) if shm.is_dir() else set()
+            self.assertEqual(after - before, set(), "the swap leaves no value file in /dev/shm")
+            self.assertEqual(list(tmp.glob("rpc-*")), [], "nor in the temp directory")
             self.assertEqual(run.returncode, 0, run.stderr)
             final = json.loads(state.read_text())
             self.assertEqual(final["param"], self.NEW)

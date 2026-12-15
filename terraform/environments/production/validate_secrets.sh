@@ -182,6 +182,49 @@ done
 
 echo ""
 
+# Sui Wallets (the whole parameter, as the task reads it)
+declare -a sui_secrets=(
+    "facilitator-sui-keypair-mainnet"
+    "facilitator-sui-keypair-testnet"
+)
+
+for secret_name in "${sui_secrets[@]}"; do
+    if secret_value=$(read_param "$secret_name"); then
+        if [[ -n "$secret_value" && "$secret_value" != "None" ]]; then
+            # User is always on stream — never print any portion of the key.
+            success "$secret_name: Valid ($(param_name "$secret_name"): set)"
+        else
+            error "$secret_name: $(param_name "$secret_name") is empty"
+        fi
+    else
+        error "$secret_name: $(param_name "$secret_name") not found in SSM"
+    fi
+done
+
+echo ""
+
+# Algorand Wallets (a 25-word mnemonic, the whole parameter)
+declare -a algorand_secrets=(
+    "facilitator-algorand-mnemonic-mainnet"
+    "facilitator-algorand-mnemonic-testnet"
+)
+
+for secret_name in "${algorand_secrets[@]}"; do
+    if secret_value=$(read_param "$secret_name"); then
+        words=$(wc -w <<< "$secret_value" | tr -d ' ')
+        if [[ "$words" == "25" ]]; then
+            # Never print a word of it.
+            success "$secret_name: Valid ($(param_name "$secret_name"): 25 words)"
+        else
+            error "$secret_name: $(param_name "$secret_name") has $words words, not 25"
+        fi
+    else
+        error "$secret_name: $(param_name "$secret_name") not found in SSM"
+    fi
+done
+
+echo ""
+
 # ============================================================================
 # RPC URL Secrets (JSON with network keys)
 # ============================================================================

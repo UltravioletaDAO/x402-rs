@@ -16,9 +16,11 @@ No URL is printed whole: only its host, since a premium URL carries its key in t
 Rollback: the parameter's previous version (`aws ssm get-parameter-history`), and the secret's
 AWSPREVIOUS stage while it exists.
 
-Usage:
-    swap_secret_rpc.py --key celo --url https://celo-rpc.quickapi.com
-    swap_secret_rpc.py --key celo --url https://x --secret facilitator-rpc-testnet
+Usage (a URL that carries a key comes on stdin, from a file only you can read, so it is not
+in this process's argv either):
+    swap_secret_rpc.py --key celo < /dev/shm/rpc-url
+    swap_secret_rpc.py --key celo --url https://forno.celo.org          # a public URL
+    swap_secret_rpc.py --key celo --secret facilitator-rpc-testnet < /dev/shm/rpc-url
 """
 import argparse
 import json
@@ -43,7 +45,7 @@ def host(url):
 
 
 def parameter_for(secret, key):
-    return "/facilitator/" + secret.removeprefix("facilitator-") + "/" + key
+    return "/facilitator/" + secret.partition("-")[2] + "/" + key
 
 
 def read_parameter(name, region):
@@ -107,11 +109,15 @@ def update_bundle(secret, key, url, region):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--key", required=True, help="lowercase network key, e.g. celo")
-    p.add_argument("--url", required=True, help="new RPC URL")
+    p.add_argument("--url", help="new RPC URL; omit it to read the URL from stdin")
     p.add_argument("--secret", default="facilitator-rpc-mainnet")
     p.add_argument("--region", default="us-east-2")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
+    if args.url is None:
+        args.url = sys.stdin.read().strip()
+    if not args.url.startswith("https://"):
+        p.error("the new RPC URL must start with https://")
 
     name = parameter_for(args.secret, args.key)
     before = read_parameter(name, args.region)

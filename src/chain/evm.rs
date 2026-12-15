@@ -1748,12 +1748,11 @@ impl EvmProvider {
                     }
 
                     // A send that reports what it let out (`witness`) is an
-                    // escrow `release` or `refundInEscrow`: a call the chain
-                    // can carry out twice, a partial release moving its amount
-                    // again. Once an attempt of it may be in a node's hands, a
-                    // nonce error can come from that very node holding it, so
-                    // it is never signed again under another nonce: the caller
-                    // gets the one transaction to look up.
+                    // escrow `release` or `refundInEscrow`. Once an attempt of
+                    // it may be in a node's hands, a nonce error can come from
+                    // that very node holding it, so it is never signed again
+                    // under another nonce: the caller gets the one transaction
+                    // to look up.
                     if is_nonce_error(&error_str)
                         && witness.as_ref().is_some_and(|w| !w.nothing_left())
                     {

@@ -20042,7 +20042,7 @@ mod settle_idempotency_tests {
         /// The node takes the transaction and answers `nonce too low`, as a
         /// node does once it holds it (or a second node behind the same
         /// balancer does): the send signs no second release under the next
-        /// nonce, which would move the amount twice. One transaction, named.
+        /// nonce. One transaction, named.
         #[tokio::test]
         async fn a_nonce_error_from_the_node_that_took_a_release_signs_no_second_one() {
             let (first, gateway) = left_then_replayed_through(

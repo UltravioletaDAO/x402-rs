@@ -253,6 +253,7 @@ pub fn spawn_with_config(providers: Arc<ProviderCache>, config: MonitorConfig) {
                              is almost certainly unmineable (priced below the current \
                              base fee). Run scripts/polygon_destrabar_cola.py --dry-run."
                         );
+                        crate::alarm::raise(crate::alarm::Alarm::EvmSignerTransactionsStuck);
                     }
                 }
             }

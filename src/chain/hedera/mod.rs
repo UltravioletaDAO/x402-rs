@@ -564,6 +564,7 @@ impl HederaProvider {
                 "[FAIL] hedera_health_failed_at_startup: {network} stays served; \
                  /health/ready reports it and the check runs again until it passes"
             );
+            crate::alarm::raise(crate::alarm::Alarm::NetworkStartupProbe);
             let ((), attempts) = crate::chain::reprobe(
                 || async {
                     match provider.health().await {

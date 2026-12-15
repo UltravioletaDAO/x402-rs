@@ -304,6 +304,7 @@ pub async fn enforce_with(
                 retry_after,
                 "ERC-8004 daily write limit reached; write refused"
             );
+            crate::alarm::raise(crate::alarm::Alarm::Erc8004DailyLimitRefusal);
             limit_reached(network, retry_after)
         }
     }

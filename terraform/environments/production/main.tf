@@ -825,7 +825,8 @@ resource "aws_iam_role" "ecs_task" {
 }
 
 # The task role's permissions boundary: the facilitator's own tables, buckets and IP
-# allowlist secret, with the data-plane calls on them, and nothing else -- no IAM, no
+# allowlist secret, with the data-plane calls on them, and PutMetricData into the alarm
+# metrics namespace (alerts-published.tf), and nothing else -- no IAM, no
 # other project's resource, no secret of the wallets (those reach the container through
 # the execution role, not this one). The role's inline policies grant less than this; a
 # policy that grants more is cut to it. tests/ecs_task_boundary.tftest.hcl fails when an
@@ -906,6 +907,19 @@ resource "aws_iam_policy" "ecs_task_boundary" {
               "s3.${var.aws_region}.amazonaws.com",
               "secretsmanager.${var.aws_region}.amazonaws.com",
             ]
+          }
+        }
+      },
+      {
+        # The alarm metrics (alerts-published.tf). PutMetricData takes no resource ARN:
+        # the namespace condition is what scopes it.
+        Sid      = "AlarmMetrics"
+        Effect   = "Allow"
+        Action   = ["cloudwatch:PutMetricData"]
+        Resource = "*"
+        Condition = {
+          StringEquals = {
+            "cloudwatch:namespace" = local.alarm_metrics_namespace
           }
         }
       },
@@ -1441,6 +1455,15 @@ resource "aws_ecs_task_definition" "facilitator" {
         # ============================================================
         {
           name  = "ENABLE_UPTO"
+          value = "true"
+        },
+        # ============================================================
+        # Alarms: metrics the task publishes (src/alarm.rs, alerts-published.tf). Needs the
+        # boundary's AlarmMetrics statement applied first; the heartbeat alarm pages when no
+        # task publishes.
+        # ============================================================
+        {
+          name  = "ALARM_METRICS_ENABLED"
           value = "true"
         },
         # ============================================================

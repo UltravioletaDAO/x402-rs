@@ -280,6 +280,7 @@ where
                     ceiling,
                     "ERC-8004 write above its gas ceiling; call not sent, no nonce consumed"
                 );
+                crate::alarm::raise(crate::alarm::Alarm::GasCeilingRefusal);
                 return Err(EstimatedSendError::GasOverLimit {
                     estimated: gas,
                     ceiling,
@@ -1399,6 +1400,7 @@ impl EvmProvider {
                             ceiling,
                             "Gas estimate above the ceiling for this call; not sent, no nonce consumed"
                         );
+                        crate::alarm::raise(crate::alarm::Alarm::GasCeilingRefusal);
                         return Err(FacilitatorLocalError::GasOverLimit {
                             network: self.chain.network,
                             estimated: gas,
@@ -1656,6 +1658,12 @@ impl EvmProvider {
                         if !attempts.left_before_the_last() && send_proved_unsent(&e) {
                             witness.proved_unsent();
                         }
+                    }
+
+                    // The chain is behind this signer's counter: the alarm counts
+                    // these refusals, from the node's answer, never from a log line.
+                    if is_nonce_too_high(&error_str) {
+                        crate::alarm::raise(crate::alarm::Alarm::EvmNonceDesync);
                     }
 
                     // A transaction the node refused before it ever entered the

@@ -43,6 +43,7 @@ pub fn expires_at(record: &Record, now: u64) -> u64 {
 /// facilitator then answers is the caller's business; this line is the alarm's.
 fn failed(op: &'static str, kind: &'static str) {
     tracing::warn!(op, kind, "{STORE_FAILURE}: receipt store request failed");
+    crate::alarm::raise(crate::alarm::Alarm::ReceiptStoreFailure);
 }
 
 #[async_trait]

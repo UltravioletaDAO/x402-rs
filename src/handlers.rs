@@ -12987,6 +12987,7 @@ async fn run_solana_registration(
                 required_sol = %mint::lamports_to_sol_string(funds.required_lamports),
                 "solana_mint_fee_payer_insufficient"
             );
+            crate::alarm::raise(crate::alarm::Alarm::SolanaMintFeePayerDry);
             return solana_mint_response(
                 network,
                 StatusCode::SERVICE_UNAVAILABLE,

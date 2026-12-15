@@ -142,6 +142,9 @@ aws-sdk-dynamodb = { version = "1.54", default-features = false, features = ["de
 # The IP allowlist (src/ip_allowlist.rs) is re-read from its secret while the
 # task runs. 1.101 needs exactly the smithy runtime the lock already carries.
 aws-sdk-secretsmanager = { version = "1.101", default-features = false, features = ["default-https-client", "rt-tokio"] }
+# Alarm metrics (src/alarm.rs): PutMetricData. ~1.106 is the newest line that
+# needs no smithy runtime newer than the lock carries; 1.107 and up pull a new one.
+aws-sdk-cloudwatch = { version = "~1.106", default-features = false, features = ["default-https-client", "rt-tokio"] }
 
 # Swagger/OpenAPI Documentation
 utoipa = { version = "6", features = ["axum_extras"] }
@@ -192,6 +195,9 @@ tonic = { version = "0.14", features = ["transport", "router", "server", "codege
 # The types a Sui node decodes an ExecuteTransaction with: the tests read what the
 # provider sends through them (already in the lock, pulled by sui-rpc).
 sui-sdk-types = { version = "0.4.0", features = ["serde", "hash"] }
+# Paused time for the alarm publisher's tests (src/alarm.rs): its flush and heartbeat
+# intervals run on tokio's clock, advanced by hand. The same tokio; a feature only.
+tokio = { version = "1.49.0", features = ["test-util"] }
 
 [features]
 telemetry = []

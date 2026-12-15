@@ -68,6 +68,7 @@ run "the_task_role_is_bounded_and_ci_writes_it_only_under_the_boundary" {
       aws_iam_role_policy.dx402_s3_access,
       aws_iam_role_policy.dx402_dynamodb_access,
       aws_iam_role_policy.hedera_settlement_access,
+      aws_iam_role_policy.alarm_metrics_publish,
     ]
   }
 
@@ -76,13 +77,14 @@ run "the_task_role_is_bounded_and_ci_writes_it_only_under_the_boundary" {
     error_message = "The task role must carry aws_iam_policy.ecs_task_boundary as its permissions boundary."
   }
 
-  # The task definition and the two inline policies the deploy applies name the role by the same
-  # name and ARN AWS gives it -- composed, so the deploy does not depend on the role.
+  # The task definition and the three inline policies the deploy applies name the role by the
+  # same name and ARN AWS gives it -- composed, so the deploy does not depend on the role.
   assert {
     condition = (
       aws_ecs_task_definition.facilitator.task_role_arn == "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${aws_iam_role.ecs_task.name}" &&
       aws_iam_role_policy.hedera_settlement_access.role == aws_iam_role.ecs_task.name &&
-      aws_iam_role_policy.ip_allowlist_read.role == aws_iam_role.ecs_task.name
+      aws_iam_role_policy.ip_allowlist_read.role == aws_iam_role.ecs_task.name &&
+      aws_iam_role_policy.alarm_metrics_publish.role == aws_iam_role.ecs_task.name
     )
     error_message = "The task definition and the deploy's task-role policies must name facilitator-production-ecs-task by its real ARN and name."
   }
@@ -101,6 +103,7 @@ run "the_task_role_is_bounded_and_ci_writes_it_only_under_the_boundary" {
         aws_iam_role_policy.dx402_s3_access.policy,
         aws_iam_role_policy.dx402_dynamodb_access.policy,
         aws_iam_role_policy.hedera_settlement_access.policy,
+        aws_iam_role_policy.alarm_metrics_publish.policy,
         ] : [
         for st in jsondecode(policy).Statement : [
           for action in flatten([st.Action]) : [
@@ -118,16 +121,38 @@ run "the_task_role_is_bounded_and_ci_writes_it_only_under_the_boundary" {
     error_message = "An inline policy of the task role grants an action or a resource outside aws_iam_policy.ecs_task_boundary: widen the boundary in the same change."
   }
 
-  # The boundary itself: the facilitator's stores and nothing else. No IAM, STS, SSM or other
-  # service, "*" only for KMS, and KMS only through the three stores' services.
+  # The boundary itself: the facilitator's stores and its alarm metrics, and nothing else. No
+  # IAM, STS, SSM or other service; "*" only for KMS, through the three stores' services, and
+  # for PutMetricData, into the alarms namespace only.
   assert {
     condition = alltrue(flatten([
       for b in jsondecode(aws_iam_policy.ecs_task_boundary.policy).Statement : [
         for action in flatten([b.Action]) :
-        b.Effect == "Allow" && anytrue([for p in ["dynamodb:", "s3:", "secretsmanager:", "kms:"] : startswith(action, p)]) && !endswith(action, "*")
+        b.Effect == "Allow" && !endswith(action, "*") && (
+          anytrue([for p in ["dynamodb:", "s3:", "secretsmanager:", "kms:"] : startswith(action, p)]) ||
+          action == "cloudwatch:PutMetricData"
+        )
       ]
     ]))
-    error_message = "The task role's boundary may name DynamoDB, S3, Secrets Manager and KMS actions only, each by name."
+    error_message = "The task role's boundary may name DynamoDB, S3, Secrets Manager and KMS actions, and cloudwatch:PutMetricData, each by name."
+  }
+
+  # PutMetricData, in the boundary and in the inline policy, only into Facilitator/Alarms: the
+  # namespace the alarms read (alerts-published.tf). Without the condition the task could write
+  # any metric, the AWS ones the other alarms read included.
+  assert {
+    condition = alltrue(flatten([
+      for policy in [aws_iam_policy.ecs_task_boundary.policy, aws_iam_role_policy.alarm_metrics_publish.policy] : [
+        for st in jsondecode(policy).Statement :
+        try(st.Condition.StringEquals["cloudwatch:namespace"], null) == "Facilitator/Alarms" &&
+        flatten([st.Action]) == ["cloudwatch:PutMetricData"]
+        if contains(flatten([st.Action]), "cloudwatch:PutMetricData")
+      ]
+      ])) && length([
+      for st in jsondecode(aws_iam_policy.ecs_task_boundary.policy).Statement : st
+      if contains(flatten([st.Action]), "cloudwatch:PutMetricData")
+    ]) == 1
+    error_message = "cloudwatch:PutMetricData must be granted alone, with the condition cloudwatch:namespace = Facilitator/Alarms, in the boundary and in AlarmMetricsPublish."
   }
 
   assert {
@@ -138,9 +163,12 @@ run "the_task_role_is_bounded_and_ci_writes_it_only_under_the_boundary" {
         toset(try(b.Condition.StringEquals["kms:ViaService"], [])) == toset([
           "dynamodb.us-east-2.amazonaws.com", "s3.us-east-2.amazonaws.com", "secretsmanager.us-east-2.amazonaws.com",
         ])
+        ) || (
+        flatten([b.Action]) == ["cloudwatch:PutMetricData"] &&
+        try(b.Condition.StringEquals["cloudwatch:namespace"], null) == "Facilitator/Alarms"
       )
     ])
-    error_message = "Only the boundary's KMS statement may name Resource \"*\", and only through DynamoDB, S3 and Secrets Manager."
+    error_message = "Only the boundary's KMS statement, through DynamoDB, S3 and Secrets Manager, and its PutMetricData statement, into Facilitator/Alarms, may name Resource \"*\"."
   }
 
   # CI's grant to write the role's inline policies holds only while the role carries this boundary.

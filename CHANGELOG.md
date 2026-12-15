@@ -1,5 +1,45 @@
 # Changelog
 
+## [2.63.0] - 2026-12-17
+
+### Alarms
+
+- **Alarms count metrics the facilitator publishes.** Each alarm the
+  facilitator raises (`src/alarm.rs`) is published to CloudWatch with
+  `PutMetricData`, as the `Events` metric of the `Facilitator/Alarms`
+  namespace with one `Alarm` dimension per alarm.
+  `terraform/environments/production/alerts-published.tf` builds one alarm
+  per name on it, with the threshold and window of the alarm it replaces. The
+  log line each alarm writes stays.
+  - Publishing is off the request path: an alarm goes on a bounded queue
+    (1,024) and a background task publishes the counts at most every 10 s. A
+    full queue drops the alarm and logs how many it dropped; a publish that
+    fails keeps its counts for the next one.
+  - Every task publishes a heartbeat once a minute.
+    `alarm-heartbeat-missing` fires after ten minutes without one, missing
+    data counting as breaching.
+  - The task role may publish to that namespace and no other: the
+    `AlarmMetricsPublish` inline policy and a statement of the role's
+    permissions boundary, both conditioned on `cloudwatch:namespace`. The
+    boundary is applied by hand before the deploy; the deploy applies the
+    policy and the alarms.
+  - The task sets `ALARM_METRICS_ENABLED=true`; without it nothing is
+    published.
+  - `receipt_store_failure` stays a metric to read, with an alarm that pages
+    nobody.
+  - The alarms on log metric filters stay until the new ones have data in
+    production. `tests/scripts/test_ci_alarms_read_published_metrics.py` fails
+    on a new log metric filter, or a new alarm on one.
+  - `aws-sdk-cloudwatch` 1.106 joins the dependencies. The lock adds it and
+    three crates it needs (`aws-smithy-cbor`, `aws-smithy-compression`,
+    `minicbor`); no other entry moves.
+
+### Logs
+
+- The remaining error logs that carry request text quote it: the v1
+  conversion of `/verify` and `/settle`, the NEAR escrow verify and settle,
+  and the facilitator's contract-call, invalid-address and other errors.
+
 ## [2.62.0] - 2026-12-15
 
 ### Escrow lifecycle orders

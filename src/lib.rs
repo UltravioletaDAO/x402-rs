@@ -16,6 +16,7 @@
 //! - [`telemetry`] — OpenTelemetry instrumentation setup for tracing and observability.
 //! - [`types`] — all shared x402 protocol structures and payload formats.
 
+pub mod alarm;
 pub mod blocklist;
 pub mod caip2;
 pub mod chain;

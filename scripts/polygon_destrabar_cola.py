@@ -35,7 +35,7 @@ It replaces stuck transactions with correctly priced 0-value self-transfers
 
 SAFETY
 ------
-* The private key is read from AWS Secrets Manager BY NAME, inside this process.
+* The private key is read from SSM Parameter Store BY NAME, inside this process.
   It is never printed, never written to disk, never passed on a command line.
 * The RPC URL is read the same way and is never printed either (it carries an
   API key). Only its hostname is shown.
@@ -53,7 +53,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -66,7 +65,8 @@ SELF_TRANSFER_GAS = 21_000
 # authoritative source for this address; it is public.
 DEFAULT_SIGNER = "0x103040545AC5031A11E8C03dd11324C7333a13C7"
 
-# Secret names come from terraform/environments/production/secrets.tf.
+# Secret names come from terraform/environments/production/secrets.tf; each is read from its
+# SSM copy, /facilitator/<name without "facilitator-">/<field>.
 DEFAULT_KEY_SECRET = "facilitator-evm-mainnet-private-key"
 DEFAULT_KEY_SECRET_FIELD = "private_key"
 DEFAULT_RPC_SECRET = "facilitator-rpc-mainnet"
@@ -298,19 +298,11 @@ class Rpc:
 
 
 def read_secret_field(secret_id: str, field: str, region: str) -> str:
-    """Fetch one field of a JSON secret. The value never leaves this process."""
-    import boto3
+    """Fetch one field of a facilitator secret from SSM, /facilitator/<name>/<field>
+    (scripts/facilitator_params.py, decision 266). The value never leaves this process."""
+    from facilitator_params import read
 
-    client = boto3.client("secretsmanager", region_name=region)
-    raw = client.get_secret_value(SecretId=secret_id)["SecretString"]
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        # Some secrets are stored as a bare string rather than a JSON object.
-        return raw.strip()
-    if field not in parsed:
-        raise KeyError(f"secret {secret_id!r} has no field {field!r}")
-    return str(parsed[field]).strip()
+    return read(secret_id, field, region).strip()
 
 
 def read_pool(rpc: Rpc, signer: str) -> Dict[int, Dict[str, int]]:

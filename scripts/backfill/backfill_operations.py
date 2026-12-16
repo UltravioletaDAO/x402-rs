@@ -52,12 +52,12 @@ BY_NAME = {
 def api_key():
     if os.environ.get("ETHERSCAN_API_KEY"):
         return os.environ["ETHERSCAN_API_KEY"]
-    out = subprocess.run(["aws", "secretsmanager", "get-secret-value",
-                          "--secret-id", "facilitator-etherscan-api-key",
-                          "--region", "us-east-2", "--query", "SecretString",
+    out = subprocess.run(["aws", "ssm", "get-parameter",
+                          "--name", "/facilitator/etherscan-api-key", "--with-decryption",
+                          "--region", "us-east-2", "--query", "Parameter.Value",
                           "--output", "text"], capture_output=True, text=True, timeout=60)
     if out.returncode != 0:
-        sys.exit("ERROR: sin ETHERSCAN_API_KEY ni secreto accesible")
+        sys.exit("ERROR: sin ETHERSCAN_API_KEY ni parametro /facilitator/etherscan-api-key accesible")
     return out.stdout.strip()
 
 

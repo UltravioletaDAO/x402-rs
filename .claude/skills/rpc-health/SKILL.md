@@ -103,14 +103,17 @@ page or the balances Lambda pointed at the dead endpoint:
 
 Testnet RPCs live in `facilitator-rpc-testnet`.
 
-**Secrets Manager is a read-modify-write.** `update-secret --secret-string`
-replaces the entire JSON document, so pulling the current value, editing one
-key and writing it back is mandatory -- otherwise the other ~12 RPC URLs are
-destroyed. `scripts/swap_secret_rpc.py` does this safely and verifies the key
-set is unchanged. Rollback is the `AWSPREVIOUS` version stage; no secret is
-ever written to disk. **It writes only the secret**: put the same URL in the
-SSM parameter of row 1 as well, or the task keeps the old one (the script ends
-by naming the parameter).
+`scripts/swap_secret_rpc.py` does rows 1 and 1b. A URL that carries a key goes
+on stdin, from a file only you can read (`swap_secret_rpc.py --key celo <
+/dev/shm/rpc-url`); `--url` is for public ones. It writes the SSM parameter of
+row 1 through a file in `/dev/shm` (never the URL in argv) and reads it back.
+While the `facilitator-rpc-mainnet` secret still exists it also updates that
+key there, read-modify-write: `update-secret --secret-string` replaces the
+entire JSON document, so the other ~12 RPC URLs are checked to survive. Once
+the secret is gone that step says so and is skipped. It prints hosts only,
+never a whole URL. Rollback: the parameter's previous version
+(`aws ssm get-parameter-history`), and the secret's `AWSPREVIOUS` stage while
+it exists.
 
 Then verify after deploy:
 

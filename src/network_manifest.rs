@@ -85,10 +85,8 @@ fn served() -> Vec<Network> {
 /// provider for, so every ERC-8004 call there fails, and why each is still
 /// listed. Each one is an open decision, never a served network: configure
 /// the network's provider, or take it out of `supported_networks`.
-const ERC8004_WITHOUT_A_PROVIDER: &[(&str, &str)] = &[(
-    "ethereum-sepolia",
-    "listed by erc8004::supported_networks, but production configures no RPC_URL_ETHEREUM_SEPOLIA: configure it, or drop Sepolia from the ERC-8004 list",
-)];
+/// Empty since 2.62.1, when Ethereum Sepolia left the ERC-8004 list.
+const ERC8004_WITHOUT_A_PROVIDER: &[(&str, &str)] = &[];
 
 /// `exactServed` for `network`, from the registry. A served network without an
 /// entry is a red `networks_json` test already; here it is a panic, not a guess.

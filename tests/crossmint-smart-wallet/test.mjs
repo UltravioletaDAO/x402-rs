@@ -8,7 +8,7 @@
  *   3. Start paywall:  node server.mjs
  *   4. Run test:        node test.mjs
  *
- * RPC resolution: AWS Secrets Manager > RPC_URL env > public fallback
+ * RPC resolution: SSM (/facilitator/rpc-mainnet/solana) > RPC_URL env > public fallback
  */
 import "dotenv/config";
 import { execSync } from "child_process";
@@ -20,7 +20,7 @@ import { createPaymentHandler } from "@faremeter/payment-solana/exact";
 import { wrap as wrapFetch } from "@faremeter/fetch";
 
 /**
- * Resolve Solana RPC URL. Prefers AWS Secrets Manager over public endpoint.
+ * Resolve Solana RPC URL. Prefers the SSM parameter over public endpoint.
  * Never logs the actual URL to avoid leaking API keys in streams/CI.
  */
 function resolveRpcUrl() {
@@ -34,13 +34,12 @@ function resolveRpcUrl() {
 
   try {
     const raw = execSync(
-      'aws secretsmanager get-secret-value --secret-id facilitator-rpc-mainnet --region us-east-2 --query SecretString --output text',
+      'aws ssm get-parameter --name /facilitator/rpc-mainnet/solana --with-decryption --region us-east-2 --query Parameter.Value --output text',
       { encoding: "utf8", timeout: 10_000, stdio: ["pipe", "pipe", "pipe"] }
     ).trim();
-    const secrets = JSON.parse(raw);
-    if (secrets.solana) {
-      console.log("[rpc] Using premium RPC from AWS Secrets Manager");
-      return secrets.solana;
+    if (raw.startsWith("https://")) {
+      console.log("[rpc] Using premium RPC from SSM (/facilitator/rpc-mainnet/solana)");
+      return raw;
     }
   } catch {
     // AWS CLI not available or no credentials

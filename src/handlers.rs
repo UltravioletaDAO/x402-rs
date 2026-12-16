@@ -17955,6 +17955,34 @@ mod settle_idempotency_tests {
             })
     }
 
+    /// ERC-8004 on Ethereum Sepolia is refused as an unsupported network
+    /// (400), not attempted against a chain production has no RPC for.
+    #[tokio::test]
+    async fn erc8004_on_ethereum_sepolia_is_an_unsupported_network() {
+        let app = secondary_read_routes::<NeverSettles>().with_state(NeverSettles {
+            providers: Arc::new(NoProviders),
+        });
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/reputation/ethereum-sepolia/1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.contains("ERC-8004 is not supported on network"),
+            "{body}"
+        );
+    }
+
     const BODY: &str = r#"{"x402Version":1,"paymentPayload":{"network":"base"},"paymentRequirements":{"network":"base"}}"#;
 
     #[derive(Clone, Default)]

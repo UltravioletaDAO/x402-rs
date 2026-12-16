@@ -4,9 +4,11 @@ Complete Stack Verification Script
 Verifies facilitator, test wallets, and USDC contracts are correctly configured
 """
 
-import boto3
-import json
+import os
+
 from web3 import Web3
+
+from facilitator_params import read_json  # scripts/facilitator_params.py: SSM, decision 266
 
 print("=" * 80)
 print("KARMACADABRA FACILITATOR STACK VERIFICATION")
@@ -18,16 +20,13 @@ EXPECTED_BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 EXPECTED_BASE_USDC_NAME = "USD Coin"
 EXPECTED_BASE_USDC_VERSION = "2"
 
-client = boto3.client('secretsmanager', region_name='us-east-2')
-
 # 1. Check Facilitator Wallet
 print("\n" + "=" * 80)
 print("[1] FACILITATOR WALLET (MAINNET)")
 print("=" * 80)
 
 try:
-    response = client.get_secret_value(SecretId='facilitator-evm-private-key')
-    config = json.loads(response['SecretString'])
+    config = read_json('facilitator-evm-private-key')
     facilitator_address = config['address']
 
     print(f"Configured: {facilitator_address}")
@@ -47,23 +46,12 @@ print("\n" + "=" * 80)
 print("[2] TEST WALLETS")
 print("=" * 80)
 
-try:
-    response = client.get_secret_value(SecretId='facilitator-test-buyer')
-    buyer_config = json.loads(response['SecretString'])
-    buyer_address = buyer_config['address']
-    print(f"Buyer:  {buyer_address}")
-except Exception as e:
-    print(f"Buyer ERROR: {e}")
-    buyer_address = None
-
-try:
-    response = client.get_secret_value(SecretId='facilitator-test-seller')
-    seller_config = json.loads(response['SecretString'])
-    seller_address = seller_config['address']
-    print(f"Seller: {seller_address}")
-except Exception as e:
-    print(f"Seller ERROR: {e}")
-    seller_address = None
+# Public addresses, from the environment: the facilitator-test-buyer and -seller secrets
+# these were read from no longer exist.
+buyer_address = os.environ.get("TEST_BUYER_ADDRESS")
+seller_address = os.environ.get("TEST_SELLER_ADDRESS")
+print(f"Buyer:  {buyer_address or 'not set (TEST_BUYER_ADDRESS)'}")
+print(f"Seller: {seller_address or 'not set (TEST_SELLER_ADDRESS)'}")
 
 # 3. Verify Base USDC Contract
 print("\n" + "=" * 80)

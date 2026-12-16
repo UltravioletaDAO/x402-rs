@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Verify AWS Secrets Manager contains correct wallet private keys.
+Verify the facilitator's wallet keys in SSM (/facilitator/<name>/private_key, decision 266)
+derive the expected addresses.
 
 This script checks that the EVM wallet secrets properly separate
 mainnet and testnet wallets to prevent the critical bug where
@@ -14,25 +15,17 @@ Expected addresses:
     Testnet: 0x34033041a5944B8F10f8E4D8496Bfb84f1A293A8
 """
 
-import subprocess
-import json
 import sys
 
+from facilitator_params import parameter_name, read  # scripts/facilitator_params.py
+
+
 def get_secret(secret_name):
-    """Get secret from AWS Secrets Manager."""
+    """The private_key field of a facilitator key, from SSM. Never printed."""
     try:
-        result = subprocess.run([
-            'aws', 'secretsmanager', 'get-secret-value',
-            '--secret-id', secret_name,
-            '--region', 'us-east-2',
-            '--query', 'SecretString',
-            '--output', 'text'
-        ], capture_output=True, text=True, timeout=30)
-        if result.returncode == 0:
-            data = json.loads(result.stdout)
-            return data.get('private_key', '')
+        return read(secret_name, "private_key")
     except Exception as e:
-        print(f"  Error retrieving secret: {e}")
+        print(f"  Error reading {parameter_name(secret_name, 'private_key')}: {type(e).__name__}")
     return None
 
 def derive_address(private_key):
@@ -47,7 +40,7 @@ def derive_address(private_key):
 
 def main():
     print("=" * 60)
-    print("AWS Secrets Manager - Wallet Address Verification")
+    print("SSM Parameter Store - Wallet Address Verification")
     print("=" * 60)
     print()
 
@@ -60,7 +53,7 @@ def main():
     results = {}
     for secret_name, env_name in secrets:
         print(f"{env_name}:")
-        print(f"  Secret: {secret_name}")
+        print(f"  Parameter: {parameter_name(secret_name, 'private_key')}")
         key = get_secret(secret_name)
         if key:
             addr = derive_address(key)

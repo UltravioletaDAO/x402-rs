@@ -156,16 +156,14 @@ def main():
                         int(block["baseFeePerGas"], 16) if block.get("baseFeePerGas") else None)
     if refusal:
         raise RuntimeError(refusal)
-    import boto3
+    from facilitator_params import read  # scripts/facilitator_params.py: SSM, decision 266
     env = "mainnet" if args.network == "arc" else "testnet"
-    raw = boto3.client("secretsmanager", region_name="us-east-2").get_secret_value(
-        SecretId=f"facilitator-evm-{env}-private-key")["SecretString"]
-    key = json.loads(raw)["private_key"]
+    key = read(f"facilitator-evm-{env}-private-key", "private_key")
     if Account.from_key(key).address.lower() != payer.lower():
         raise RuntimeError("Configured signer differs from the documented canary wallet")
     nonce = "0x" + secrets.token_hex(32)
     body = payment(args.network, chain_id, payer, recipient, key, nonce, args.x402_version)
-    del key, raw
+    del key
     base = args.facilitator.rstrip("/")
     status, verified = request(base + "/verify", body)
     if status != 200 or not verified.get("isValid"):

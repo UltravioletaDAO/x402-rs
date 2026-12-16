@@ -28,7 +28,6 @@
 //! - Robinhood Chain (Arbitrum Orbit; gas is paid in ETH)
 //!
 //! ## EVM Testnets
-//! - Ethereum Sepolia
 //! - Base Sepolia
 //! - Polygon Amoy
 //! - Arbitrum Sepolia
@@ -324,8 +323,8 @@ pub fn get_contracts(network: &Network) -> Option<Erc8004Contracts> {
         Network::SkaleBase => Some(SKALE_BASE_MAINNET_CONTRACTS),
         Network::Arc => Some(ARC_MAINNET_CONTRACTS),
         Network::Robinhood => Some(ROBINHOOD_MAINNET_CONTRACTS),
-        // Testnets
-        Network::EthereumSepolia => Some(ETHEREUM_SEPOLIA_CONTRACTS),
+        // Testnets. Not Ethereum Sepolia: its registries are deployed, but
+        // production configures no RPC for it, so every call there failed.
         Network::BaseSepolia => Some(BASE_SEPOLIA_CONTRACTS),
         Network::PolygonAmoy => Some(POLYGON_AMOY_CONTRACTS),
         Network::ArbitrumSepolia => Some(ARBITRUM_SEPOLIA_CONTRACTS),
@@ -362,7 +361,6 @@ pub fn supported_networks() -> Vec<Network> {
         Network::Arc,
         Network::Robinhood,
         // EVM Testnets
-        Network::EthereumSepolia,
         Network::BaseSepolia,
         Network::PolygonAmoy,
         Network::ArbitrumSepolia,
@@ -488,11 +486,13 @@ mod tests {
         );
     }
 
+    /// Ethereum Sepolia is not served: production has no RPC for it, so the
+    /// handlers refuse it as an unsupported network instead of failing.
     #[test]
-    fn test_ethereum_sepolia_supported() {
-        assert!(is_erc8004_supported(&Network::EthereumSepolia));
-        let contracts = get_contracts(&Network::EthereumSepolia).unwrap();
-        assert!(contracts.validation_registry.is_some());
+    fn ethereum_sepolia_is_not_served() {
+        assert!(!is_erc8004_supported(&Network::EthereumSepolia));
+        assert!(get_contracts(&Network::EthereumSepolia).is_none());
+        assert!(!supported_networks().contains(&Network::EthereumSepolia));
     }
 
     #[test]
@@ -627,7 +627,6 @@ mod tests {
     #[test]
     fn test_all_testnets_use_testnet_addresses() {
         let testnet_networks = vec![
-            Network::EthereumSepolia,
             Network::BaseSepolia,
             Network::PolygonAmoy,
             Network::ArbitrumSepolia,
@@ -678,21 +677,21 @@ mod tests {
     #[test]
     fn the_supported_network_count_matches_what_openapi_advertises() {
         let networks = supported_networks();
-        assert_eq!(networks.len(), 25, "openapi.rs advertises 25 networks");
+        assert_eq!(networks.len(), 24, "openapi.rs advertises 24 networks");
 
         let solana = networks
             .iter()
             .filter(|n| matches!(n, Network::Solana | Network::SolanaDevnet))
             .count();
         assert_eq!(solana, 2, "Solana mainnet + devnet are part of the count");
-        assert_eq!(networks.len() - solana, 23, "23 EVM networks");
+        assert_eq!(networks.len() - solana, 22, "22 EVM networks");
     }
 
     /// Every network, by name, and nothing else.
     ///
     /// This test never ran until 2.37.0: its `#[test]` had been duplicated onto
     /// the test above, and it went on asserting 20 while the list held 21.
-    /// Twenty-five distinct `contains` plus a length of 25 pin the exact set.
+    /// Twenty-four distinct `contains` plus a length of 24 pin the exact set.
     #[test]
     fn test_supported_networks_list() {
         let networks = supported_networks();
@@ -708,7 +707,6 @@ mod tests {
         assert!(networks.contains(&Network::Avalanche));
         assert!(networks.contains(&Network::Scroll));
         // EVM Testnets
-        assert!(networks.contains(&Network::EthereumSepolia));
         assert!(networks.contains(&Network::BaseSepolia));
         assert!(networks.contains(&Network::PolygonAmoy));
         assert!(networks.contains(&Network::ArbitrumSepolia));
@@ -727,8 +725,8 @@ mod tests {
         // Robinhood Chain
         assert!(networks.contains(&Network::Robinhood));
         assert!(networks.contains(&Network::RobinhoodTestnet));
-        // Total count: 17 EVM + 2 SKALE + 2 Arc + 2 Robinhood + 2 Solana = 25
-        assert_eq!(networks.len(), 25);
+        // Total count: 16 EVM + 2 SKALE + 2 Arc + 2 Robinhood + 2 Solana = 24
+        assert_eq!(networks.len(), 24);
     }
 
     #[test]
@@ -745,7 +743,7 @@ mod tests {
         assert!(names.contains(&"monad".to_string()));
         assert!(names.contains(&"avalanche".to_string()));
         assert!(names.contains(&"scroll".to_string()));
-        assert!(names.contains(&"ethereum-sepolia".to_string()));
+        assert!(!names.contains(&"ethereum-sepolia".to_string()));
         assert!(names.contains(&"base-sepolia".to_string()));
         assert!(names.contains(&"polygon-amoy".to_string()));
         assert!(names.contains(&"arbitrum-sepolia".to_string()));
@@ -764,7 +762,7 @@ mod tests {
         // Robinhood Chain names
         assert!(names.contains(&"robinhood".to_string()));
         assert!(names.contains(&"robinhood-testnet".to_string()));
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 24);
     }
 
     /// Every ERC-8004 count and network list typed by hand in a published

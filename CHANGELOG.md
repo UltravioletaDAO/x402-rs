@@ -1,5 +1,26 @@
 # Changelog
 
+## [2.62.1] - 2026-12-16
+
+### ERC-8004
+
+- Ethereum Sepolia leaves the ERC-8004 networks. Production configures no
+  RPC for it, so every ERC-8004 call there failed with a `500`. A call naming
+  it now answers `400` ("ERC-8004 is not supported on network
+  ethereum-sepolia"), like any other network without ERC-8004; its registries
+  stay deployed. Every published count and list of ERC-8004 networks goes
+  from 25 to 24 (14 mainnets, 10 testnets).
+
+### Load balancer
+
+- The HTTPS listener moves to `ELBSecurityPolicy-TLS13-1-2-PQ-2025-09`, the
+  post-quantum variant of `ELBSecurityPolicy-TLS13-1-2-2021-06`: the same
+  TLS 1.3 and 1.2 ciphers, plus the hybrid `X25519MLKEM768` key exchange for
+  a TLS 1.3 client that offers it. A client that does not offer it negotiates
+  as before. The deploy applies it: the ECS service depends on the listener,
+  so the deploy's targeted apply takes the listener in with it.
+  `tests/alb_tls_policy.tftest.hcl` holds the policy.
+
 ## [2.62.0] - 2026-12-15
 
 ### Escrow lifecycle orders

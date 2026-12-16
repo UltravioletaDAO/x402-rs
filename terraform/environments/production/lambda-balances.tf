@@ -38,7 +38,13 @@ resource "aws_iam_role_policy_attachment" "balances_lambda_basic" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
-# Policy for accessing Secrets Manager (RPC URLs with API keys)
+# The premium RPC URLs (with API keys): the per-network SSM parameters the task reads too,
+# /facilitator/rpc-mainnet/<network> (decision 266), read in one GetParametersByPath per cold
+# start. CI cannot write this role's policies (cicd-iam-policy.tf writes the task role's
+# alone): a change here is applied by hand, before the deploy that needs it.
+#
+# The Secrets Manager statement stays until the facilitator-rpc-* secrets are deleted: the
+# Lambda running when this is applied still reads them, until the deploy replaces its code.
 resource "aws_iam_role_policy" "balances_lambda_secrets" {
   name = "secrets-access"
   role = aws_iam_role.balances_lambda.id
@@ -54,6 +60,32 @@ resource "aws_iam_role_policy" "balances_lambda_secrets" {
         Resource = [
           "arn:aws:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:facilitator-rpc-*"
         ]
+      },
+      {
+        Sid    = "RpcParameters"
+        Effect = "Allow"
+        Action = ["ssm:GetParametersByPath"]
+        # The path itself and below it: the request names it with a trailing slash.
+        Resource = [
+          "${local.facilitator_parameter_arn_prefix}/rpc-mainnet",
+          "${local.facilitator_parameter_arn_prefix}/rpc-mainnet/*",
+        ]
+      },
+      {
+        # The key of every /facilitator/ parameter, by its alias, through SSM only -- as the
+        # task's execution role has it (main.tf, secrets_access).
+        Sid      = "RpcParametersKey"
+        Effect   = "Allow"
+        Action   = ["kms:Decrypt"]
+        Resource = "*"
+        Condition = {
+          StringEquals = {
+            "kms:ViaService" = "ssm.${var.aws_region}.amazonaws.com"
+          }
+          "ForAnyValue:StringEquals" = {
+            "kms:ResourceAliases" = local.bazaar_admin_token_kms_alias
+          }
+        }
       },
       {
         # Per-chain health and balance metrics (see alerts.tf). PutMetricData

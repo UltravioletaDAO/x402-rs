@@ -2,7 +2,8 @@
 # Lambda Function for Wallet Balances API
 # ============================================================================
 # This Lambda fetches wallet balances from all networks and returns them
-# via API Gateway. RPC URLs with API keys are stored in Secrets Manager.
+# via API Gateway. RPC URLs with API keys are SSM parameters,
+# /facilitator/rpc-mainnet/<network>, the ones the task reads (lambda/balances/handler.py).
 #
 # Endpoint: https://facilitator.ultravioletadao.xyz/api/balances
 # ============================================================================
@@ -143,8 +144,8 @@ resource "aws_lambda_function" "balances" {
       # then GraphQL; no public Sui node serves JSON-RPC any more.
       RPC_URL_SUI         = "https://fullnode.mainnet.sui.io:443,https://sui-grpc.publicnode.com:443"
       RPC_URL_SUI_TESTNET = "https://fullnode.testnet.sui.io:443,https://sui-testnet-grpc.publicnode.com:443"
-      # Private RPC URLs (with API keys) - override via Secrets Manager
-      # RPC_URL_SOLANA will be set from secretsmanager
+      # Private RPC URLs (with API keys) are never here: the Lambda reads them from SSM,
+      # /facilitator/rpc-mainnet/<network>, and they win over these.
     }, local.arc_balance_rpc_environment, local.hedera_balance_environment)
   }
 

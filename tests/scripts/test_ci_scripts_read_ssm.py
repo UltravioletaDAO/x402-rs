@@ -132,8 +132,11 @@ EXEMPT: dict[str, tuple[str, object]] = {
 
 
 def tracked() -> list[Path]:
+    """Every file git knows or would add: tracked, or new and not ignored."""
     try:
-        out = subprocess.run(["git", "ls-files", "-z"], cwd=REPO, capture_output=True, check=True)
+        # Tracked files and new ones not ignored: a file is checked before it is committed too.
+        out = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard"], cwd=REPO,
+                             capture_output=True, check=True)
         return [REPO / p for p in out.stdout.decode().split("\0") if p]
     except (OSError, subprocess.CalledProcessError):
         return [p for p in REPO.rglob("*") if ".git" not in p.parts and "target" not in p.parts]

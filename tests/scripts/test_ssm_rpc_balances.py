@@ -100,10 +100,66 @@ class LambdaReadsRpcsFromSsm(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(self.handler.load_private_rpcs(), {})
 
-    def test_the_lambda_names_no_secrets_manager_secret(self):
-        text = HANDLER.read_text(encoding="utf-8")
-        self.assertNotIn("secretsmanager", text.lower())
-        self.assertNotIn("facilitator-rpc-", text)
+    def test_the_lambda_names_no_facilitator_secret(self):
+        # That it calls no Secrets Manager API at all, test_ci_scripts_read_ssm.py holds.
+        self.assertNotIn("facilitator-rpc-", HANDLER.read_text(encoding="utf-8"))
+
+
+class PrivateRpcsMissingMetric(unittest.TestCase):
+    """The count of premium RPCs the Lambda could not load: the only signal of a refused read,
+    which otherwise just moves every network to its public RPC (alerts.tf,
+    balances_private_rpcs_missing). Counted from what the invocation loaded, with no read of
+    its own."""
+
+    def test_publishing_reads_nothing_itself(self):
+        handler = load()
+        handler.boto3 = Recorder(error=AssertionError("publish_chain_metrics read SSM"))
+        import sys
+        from unittest.mock import patch
+        sent = []
+        cloudwatch = types.SimpleNamespace(put_metric_data=lambda **kw: sent.append(kw))
+        with patch.dict(sys.modules, {"boto3": types.SimpleNamespace(client=lambda s: cloudwatch)}), \
+                redirect_stdout(io.StringIO()):
+            handler.publish_chain_metrics({"base-mainnet": "1.0"})
+        missing = [d["Value"] for c in sent for d in c["MetricData"] if d["MetricName"] == "PrivateRpcsMissing"]
+        self.assertEqual(missing, [12.0], "nothing loaded in this invocation: all missing")
+        self.assertEqual(handler.boto3.calls, [])
+
+    def published(self, boto3_for_ssm):
+        import sys
+        from unittest.mock import patch
+        handler = load()
+        handler.boto3 = boto3_for_ssm
+        with redirect_stdout(io.StringIO()):
+            handler.load_private_rpcs()  # as get_network_configs does, earlier in the invocation
+        sent = []
+        cloudwatch = types.SimpleNamespace(put_metric_data=lambda **kw: sent.append(kw))
+        fake = types.SimpleNamespace(client=lambda service: cloudwatch)
+        with patch.dict(sys.modules, {"boto3": fake}), redirect_stdout(io.StringIO()):
+            handler.publish_chain_metrics({"base-mainnet": "1.0"})
+        metric = [d for call in sent for d in call["MetricData"] if d["MetricName"] == "PrivateRpcsMissing"]
+        self.assertEqual(len(metric), 1)
+        self.assertEqual(sent[0]["Namespace"], "Facilitator/Chains")
+        return metric[0]["Value"], handler
+
+    def test_zero_when_every_network_loads(self):
+        names = load().PRIVATE_RPC_NETWORKS
+        pages = [{"Parameters": [{"Name": f"/facilitator/rpc-mainnet/{n}", "Value": f"https://{n}.example/K"}
+                                 for n in names]}]
+        value, _ = self.published(Recorder(pages))
+        self.assertEqual(value, 0.0)
+
+    def test_every_network_when_the_read_is_refused(self):
+        denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": ""}}, "GetParametersByPath")
+        value, handler = self.published(Recorder(error=denied))
+        self.assertEqual(value, float(len(handler.PRIVATE_RPC_NETWORKS)))
+        self.assertEqual(len(handler.PRIVATE_RPC_NETWORKS), 12)
+
+    def test_the_one_a_missing_parameter_leaves_out(self):
+        names = [n for n in load().PRIVATE_RPC_NETWORKS if n != "robinhood"]
+        pages = [{"Parameters": [{"Name": f"/facilitator/rpc-mainnet/{n}", "Value": "https://x/K"} for n in names]}]
+        value, _ = self.published(Recorder(pages))
+        self.assertEqual(value, 1.0)
 
 
 if __name__ == "__main__":

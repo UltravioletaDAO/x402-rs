@@ -64,6 +64,15 @@ def get_private_rpc(network_key: str) -> str | None:
     return load_private_rpcs().get(network_key)
 
 
+# The mainnets this Lambda reads a premium RPC for. Each one it cannot load from SSM is
+# counted in the PrivateRpcsMissing metric (alerts.tf, balances_private_rpcs_missing): a
+# refused or failed read leaves them all on public RPCs, and robinhood unmeasured.
+PRIVATE_RPC_NETWORKS = (
+    "base", "avalanche", "polygon", "optimism", "celo", "hyperevm", "ethereum",
+    "arbitrum", "unichain", "robinhood", "solana", "near",
+)
+
+
 def rpc_host(rpc_url: str) -> str:
     """The host of an RPC URL, for a log line: a private one carries its key in the
     path (QuickNode, Alchemy), so the path never reaches the log (src/redact.rs)."""
@@ -171,9 +180,7 @@ def get_network_configs() -> dict[str, dict]:
     """
     # Load private RPCs from SSM for mainnets
     private_rpcs = {}
-    for network_key in ["base", "avalanche", "polygon", "optimism", "celo",
-                        "hyperevm", "ethereum", "arbitrum", "unichain", "robinhood",
-                        "solana", "near"]:
+    for network_key in PRIVATE_RPC_NETWORKS:
         private_rpc = get_private_rpc(network_key)
         if private_rpc:
             private_rpcs[network_key] = private_rpc
@@ -938,6 +945,16 @@ def publish_chain_metrics(balances: dict[str, str | None]) -> None:
                     # Readable but not a number: report it as reachable and skip
                     # the balance rather than guessing a value an alarm would act on.
                     print(f"[WARN] non-numeric balance for {network}: {balance!r}")
+
+        # How many premium RPCs this invocation could not load from SSM: 0 when the read
+        # worked. What get_network_configs loaded, from the cache: no second read here (a
+        # failed read is not cached, so it counts as all of them missing).
+        loaded = _private_rpcs or {}
+        data.append({
+            "MetricName": "PrivateRpcsMissing",
+            "Value": float(sum(1 for n in PRIVATE_RPC_NETWORKS if n not in loaded)),
+            "Unit": "Count",
+        })
 
         # PutMetricData caps at 1000 metrics per call; we send ~32. Chunk anyway so
         # adding chains never silently truncates the tail.

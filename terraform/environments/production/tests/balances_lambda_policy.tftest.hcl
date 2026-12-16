@@ -53,7 +53,16 @@ run "the_lambda_reads_the_rpc_parameters_through_ssm" {
     error_message = "The balances Lambda must decrypt only through SSM, with the key alias/facilitator-bazaar-admin-token names."
   }
 
-  # No other SSM or KMS action, and no SSM write.
+  # KMS in exactly one statement, the one above: no Decrypt without its conditions beside it.
+  assert {
+    condition = length([
+      for st in jsondecode(aws_iam_role_policy.balances_lambda_secrets.policy).Statement : st
+      if anytrue([for action in flatten([st.Action]) : startswith(action, "kms:")])
+    ]) == 1
+    error_message = "Only the RpcParametersKey statement may grant a KMS action."
+  }
+
+  # No other SSM action, and no SSM write.
   assert {
     condition = alltrue(flatten([
       for st in jsondecode(aws_iam_role_policy.balances_lambda_secrets.policy).Statement : [
@@ -62,5 +71,26 @@ run "the_lambda_reads_the_rpc_parameters_through_ssm" {
       ]
     ]))
     error_message = "The balances Lambda may only read parameters by path."
+  }
+}
+
+# A refused SSM read only logs in the Lambda: this alarm is what says it.
+run "a_refused_read_pages" {
+  command = plan
+
+  plan_options {
+    target = [aws_cloudwatch_metric_alarm.balances_private_rpcs_missing]
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.balances_private_rpcs_missing.namespace == "Facilitator/Chains" &&
+      aws_cloudwatch_metric_alarm.balances_private_rpcs_missing.metric_name == "PrivateRpcsMissing" &&
+      aws_cloudwatch_metric_alarm.balances_private_rpcs_missing.comparison_operator == "GreaterThanOrEqualToThreshold" &&
+      aws_cloudwatch_metric_alarm.balances_private_rpcs_missing.threshold == 1 &&
+      aws_cloudwatch_metric_alarm.balances_private_rpcs_missing.statistic == "Minimum" &&
+      length(aws_cloudwatch_metric_alarm.balances_private_rpcs_missing.alarm_actions) == 1
+    )
+    error_message = "balances_private_rpcs_missing must page when the Lambda reports PrivateRpcsMissing >= 1 in Facilitator/Chains."
   }
 }

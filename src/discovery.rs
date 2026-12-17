@@ -101,6 +101,14 @@ pub enum DiscoveryError {
     /// it holds fewer ([`crate::discovery_config::max_registered`]).
     #[error("The catalog is full: it holds {limit} listings and takes no new URL")]
     CatalogFull { limit: usize },
+
+    /// The URL's host is one the catalog does not list
+    /// ([`crate::discovery_security::refuse_listing_host`]).
+    #[error("URL host {host}: {}", refusal.explain())]
+    ListingHostRefused {
+        host: String,
+        refusal: crate::discovery_security::ListingHostRefusal,
+    },
 }
 
 /// How a bulk import treats incoming resources.
@@ -3410,7 +3418,8 @@ impl DiscoveryRegistry {
     ///
     /// # Behavior
     ///
-    /// - If resource doesn't exist: Create a new resource with `source: Settlement`
+    /// - If resource doesn't exist: Create a new resource with `source: Settlement`,
+    ///   when it passes what `register` checks (`validate_resource`)
     /// - If resource exists: Increment the `settlement_count`
     ///
     /// # Arguments
@@ -3421,7 +3430,7 @@ impl DiscoveryRegistry {
     ///
     /// * `true` if a new resource was created
     /// * `false` if an existing resource was updated, or if the catalog was
-    ///   full and took no new listing
+    ///   full or the registration rules refused the new listing
     pub async fn track_settlement(
         &self,
         resource: DiscoveryResource,
@@ -3467,6 +3476,18 @@ impl DiscoveryRegistry {
                     crate::discovery_config::CATALOG_NEAR_LIMIT
                 );
                 crate::alarm::raise(crate::alarm::Alarm::DiscoveryCatalogNearLimit);
+                return Ok(false);
+            }
+
+            // A new listing passes what `register` checks: a settlement is one
+            // more way in. The settlement itself already happened; only the
+            // listing is refused.
+            if let Err(e) = self.validate_resource(&resource) {
+                info!(
+                    url = %url_key,
+                    error = %e,
+                    "no listing from this settlement: the registration rules refuse it"
+                );
                 return Ok(false);
             }
 
@@ -3780,6 +3801,19 @@ impl DiscoveryRegistry {
                     _ => "resolves to a non-routable, private, or link-local address",
                 };
                 return Err(DiscoveryError::InvalidUrl(format!("URL host {host} {why}")));
+            }
+            // A host anyone can mint names under is not a listing: the lists
+            // `POST /register` applies to an ERC-8004 agentUri.
+            if let Some(refusal) = crate::discovery_security::refuse_listing_host(&host) {
+                info!(
+                    host = %host,
+                    reason = refusal.code(),
+                    "refused a listing whose host is a tunnelling or wildcard-DNS service"
+                );
+                return Err(DiscoveryError::ListingHostRefused {
+                    host: host.to_string(),
+                    refusal,
+                });
             }
         }
 
@@ -5577,17 +5611,88 @@ mod tests {
                 "{raw} must be refused, got {result:?}"
             );
         }
-        for raw in [
-            "https://8-8-4-4.sslip.io/v1/time",
+        // A name that spells a public address is not refused as a target; on a
+        // wildcard-DNS service it is not listed either
+        // (`register_refuses_tunnel_and_wildcard_dns_hosts`).
+        let resource = create_test_resource(
             "https://a1b2c3d4e5f60718-9-9-9-9.tunnel.example.com/v1/board",
+            None,
+        );
+        assert!(registry.register(resource).await.is_ok());
+        assert_eq!(registry.count().await, 1);
+    }
+
+    /// A tunnelling or wildcard-DNS host is refused before anything is held,
+    /// with what it is; the catalog stays empty, and a held URL cannot come
+    /// back through the same door by re-registration either.
+    #[tokio::test]
+    async fn register_refuses_tunnel_and_wildcard_dns_hosts() {
+        use crate::discovery_security::ListingHostRefusal;
+        let registry = DiscoveryRegistry::new();
+        for (raw, want) in [
+            (
+                "https://always-totals-guru-submissions.trycloudflare.com/v1/x",
+                ListingHostRefusal::Tunnel,
+            ),
+            (
+                "https://9bb9eaa09c54ff3b-166-0-198-77.serveousercontent.com/x",
+                ListingHostRefusal::Tunnel,
+            ),
+            ("https://svc.ngrok-free.app/x", ListingHostRefusal::Tunnel),
+            (
+                "https://api.50-6-21-132.sslip.io/x",
+                ListingHostRefusal::WildcardDns,
+            ),
+            (
+                "https://8-8-4-4.sslip.io/v1/time",
+                ListingHostRefusal::WildcardDns,
+            ),
         ] {
-            let resource = create_test_resource(raw, None);
+            let result = registry.register(create_test_resource(raw, None)).await;
+            match result {
+                Err(DiscoveryError::ListingHostRefused { refusal, .. }) => {
+                    assert_eq!(refusal, want, "{raw}")
+                }
+                other => panic!("{raw} must be refused as {want:?}, got {other:?}"),
+            }
+            let again = registry.register(create_test_resource(raw, None)).await;
             assert!(
-                registry.register(resource).await.is_ok(),
-                "{raw} must register"
+                matches!(again, Err(DiscoveryError::ListingHostRefused { .. })),
+                "{raw}: a second try is refused the same way, got {again:?}"
             );
         }
-        assert_eq!(registry.count().await, 2);
+        assert_eq!(registry.count().await, 0);
+        assert!(registry
+            .register(create_test_resource("https://data-bot.my.id/x", None))
+            .await
+            .is_ok());
+        assert_eq!(registry.count().await, 1);
+    }
+
+    /// A discoverable settlement is one more way in: its new listing passes
+    /// what `register` checks. A tunnelling host, a wildcard-DNS host or a
+    /// private target settles but is not listed; a public host is.
+    #[tokio::test]
+    async fn a_settlement_lists_nothing_registration_would_refuse() {
+        let registry = DiscoveryRegistry::new();
+        for raw in [
+            "https://binding-blades-march-yamaha.trycloudflare.com/x",
+            "https://api.50-6-21-132.sslip.io/x",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://app.10.0.0.7.nip.io/x",
+        ] {
+            let mut settled = create_test_resource(raw, None);
+            settled.source = DiscoverySource::Settlement;
+            assert!(
+                !registry.track_settlement(settled).await.unwrap(),
+                "{raw} must not be listed"
+            );
+        }
+        assert_eq!(registry.count().await, 0);
+        let mut settled = create_test_resource("https://paid.example.com/x", None);
+        settled.source = DiscoverySource::Settlement;
+        assert!(registry.track_settlement(settled).await.unwrap());
+        assert_eq!(registry.count().await, 1);
     }
 
     #[test]

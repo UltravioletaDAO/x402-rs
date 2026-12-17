@@ -204,9 +204,10 @@ impl HostRefusal {
 ///   (`fe80--9.sslip.io`);
 /// - any host under a DNS-rebinding service.
 ///
-/// A name that spells a PUBLIC address is not refused: listings on
-/// `8-8-4-4.sslip.io` exist. Its lookup is still checked like any
-/// other ([`check_url_target`]).
+/// A name that spells a PUBLIC address is not refused here: listings on
+/// `8-8-4-4.sslip.io` exist, and their probes are checked like any other
+/// ([`check_url_target`]). A NEW listing on a wildcard-DNS service is refused
+/// by [`refuse_listing_host`].
 pub fn refuse_host(host: &url::Host<&str>) -> Option<HostRefusal> {
     let disallowed_v4 = |ip: std::net::Ipv4Addr| is_disallowed_target_ip(&IpAddr::V4(ip));
     match host {
@@ -267,6 +268,65 @@ fn is_under(host: &str, suffix: &str) -> bool {
         || host
             .strip_suffix(suffix)
             .is_some_and(|rest| rest.ends_with('.'))
+}
+
+/// Why the Bazaar does not list a host it could reach ([`refuse_listing_host`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListingHostRefusal {
+    /// A tunnelling service (`*.trycloudflare.com`, `*.ngrok-free.app`, ...):
+    /// a laptop behind a name that looks like a service, under a name the
+    /// service hands out for the session.
+    Tunnel,
+    /// A wildcard-DNS service (`*.sslip.io`, `*.nip.io`, ...): any address
+    /// under any number of names, none of them a domain somebody holds.
+    WildcardDns,
+}
+
+impl ListingHostRefusal {
+    /// Stable machine-readable code, returned as `errorCode`.
+    pub fn code(self) -> &'static str {
+        match self {
+            ListingHostRefusal::Tunnel => "listing_host_tunnel",
+            ListingHostRefusal::WildcardDns => "listing_host_wildcard_dns",
+        }
+    }
+
+    /// What to fix, for the `error` text.
+    pub fn explain(self) -> &'static str {
+        match self {
+            ListingHostRefusal::Tunnel => {
+                "the URL's host is a tunnelling service; list the service on a domain it holds"
+            }
+            ListingHostRefusal::WildcardDns => {
+                "the URL's host is a wildcard-DNS service; list the service on a domain it holds"
+            }
+        }
+    }
+}
+
+/// A host the Bazaar does not take a NEW listing for, though it could reach it:
+/// one under a tunnelling or a wildcard-DNS service. The lists are the ones
+/// `POST /register` applies to an ERC-8004 `agentUri`
+/// (`config/erc8004_agent_uri_rules.json`, [`crate::erc8004::agent_uri`]).
+///
+/// [`refuse_host`] answers what no request may reach; this answers what the
+/// catalog does not list. Neither kind of host is a domain a seller holds:
+/// every name is free, so one registrant can list any number of them, and a
+/// listing under one says nothing about who answers it tomorrow. A listing
+/// already held is not dropped by this, and its probes still go out.
+pub fn refuse_listing_host(host: &url::Host<&str>) -> Option<ListingHostRefusal> {
+    let url::Host::Domain(domain) = host else {
+        return None;
+    };
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    let under = |list: &[String]| list.iter().any(|s| is_under(&domain, s));
+    if under(crate::erc8004::agent_uri::tunnel_domains()) {
+        Some(ListingHostRefusal::Tunnel)
+    } else if under(crate::erc8004::agent_uri::wildcard_dns_domains()) {
+        Some(ListingHostRefusal::WildcardDns)
+    } else {
+        None
+    }
 }
 
 /// Validate a URL's scheme/userinfo/port, then resolve its host and confirm no
@@ -921,6 +981,84 @@ mod tests {
         for raw in ALLOWED_HOSTS {
             let url = Url::parse(raw).unwrap();
             assert_eq!(refuse_host(&url.host().unwrap()), None, "{raw} must pass");
+        }
+    }
+
+    /// Every host under a tunnelling or wildcard-DNS service of the rules is
+    /// not listed, whatever the case or a trailing dot; a domain that only
+    /// CONTAINS one of those names, and an IP literal, are not this rule's.
+    #[test]
+    fn refuse_listing_host_reads_the_agent_uri_lists() {
+        use crate::erc8004::agent_uri::{tunnel_domains, wildcard_dns_domains};
+        let host = |raw: &str| Url::parse(raw).unwrap();
+        for (list, want) in [
+            (tunnel_domains(), ListingHostRefusal::Tunnel),
+            (wildcard_dns_domains(), ListingHostRefusal::WildcardDns),
+        ] {
+            assert!(!list.is_empty());
+            for domain in list {
+                for raw in [
+                    format!("https://{domain}/x"),
+                    format!("https://svc-1.{domain}/x"),
+                ] {
+                    let url = host(&raw);
+                    assert_eq!(
+                        refuse_listing_host(&url.host().unwrap()),
+                        Some(want),
+                        "{raw}"
+                    );
+                }
+            }
+        }
+        for (raw, want) in [
+            (
+                "https://armor-cash-wal-absence.trycloudflare.com/v1/x",
+                ListingHostRefusal::Tunnel,
+            ),
+            (
+                "https://9bb9eaa09c54ff3b-166-0-198-77.serveousercontent.com/x",
+                ListingHostRefusal::Tunnel,
+            ),
+            (
+                "https://SVC.TryCloudflare.COM./x",
+                ListingHostRefusal::Tunnel,
+            ),
+            (
+                "https://api.50-6-21-132.sslip.io/x",
+                ListingHostRefusal::WildcardDns,
+            ),
+            (
+                "https://8-8-4-4.sslip.io/v1/time",
+                ListingHostRefusal::WildcardDns,
+            ),
+            (
+                "http://x-app.8.8.8.8.nip.io/",
+                ListingHostRefusal::WildcardDns,
+            ),
+        ] {
+            let url = host(raw);
+            assert_eq!(
+                refuse_listing_host(&url.host().unwrap()),
+                Some(want),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "https://api.example.com/x",
+            "https://data-bot.my.id/x",
+            "https://trycloudflare.com.seller.example/x",
+            "https://notsslip.io/x",
+            "https://mytrycloudflare.com/x",
+            "https://a1b2c3d4e5f60718-9-9-9-9.tunnel.example.com/v1/board",
+            "https://93.184.216.34/x",
+            "https://[2606:4700::1111]/x",
+        ] {
+            let url = host(raw);
+            assert_eq!(
+                refuse_listing_host(&url.host().unwrap()),
+                None,
+                "{raw} must pass"
+            );
         }
     }
 

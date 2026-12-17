@@ -1,5 +1,32 @@
 # Changelog
 
+## [2.64.0] - 2026-12-18
+
+### Bazaar
+
+- **The Bazaar lists no host under a tunnelling or a wildcard-DNS service.**
+  `POST /discovery/register` answers `400` with `errorCode`
+  `listing_host_tunnel` (`*.trycloudflare.com`, `*.ngrok-free.app`,
+  `*.serveousercontent.com`, ...) or `listing_host_wildcard_dns`
+  (`*.sslip.io`, `*.nip.io`, ...) and the `host`. The domain lists are the
+  ones `POST /register` applies to an ERC-8004 `agentUri`
+  (`config/erc8004_agent_uri_rules.json`), read through
+  `discovery_security::refuse_listing_host`.
+  - **Neither is a domain a seller holds:** every name under them is free, so
+    one registrant can list any number of them, and a listing under one says
+    nothing about who answers it tomorrow.
+  - **New URL or re-registration alike:** a re-registration of a held URL on
+    such a host is refused the same way. A listing already held stays, and its
+    probes go out as before.
+  - **A discoverable settlement is one more way in.** Its new listing now
+    passes what registration checks; until now it skipped every check of the
+    URL. The settlement itself is unaffected; only the listing is not made. An
+    existing listing still counts the settlement.
+  - **Unchanged:** a host that spells a public address on any other domain,
+    and a public IP literal.
+  - **Documented** in the OpenAPI description of the route, `/llms-full.txt`
+    and `/skill.md`.
+
 ## [2.63.0] - 2026-12-17
 
 ### Alarms

@@ -1024,6 +1024,10 @@ mod tests {
                 ListingHostRefusal::Tunnel,
             ),
             (
+                "https://q2w3e4r5t6y7u8i9o0p1a2s3d4.srv.us/x",
+                ListingHostRefusal::Tunnel,
+            ),
+            (
                 "https://api.50-6-21-132.sslip.io/x",
                 ListingHostRefusal::WildcardDns,
             ),

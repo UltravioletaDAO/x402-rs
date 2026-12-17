@@ -4,7 +4,8 @@
 
 ### Bazaar
 
-- **The Bazaar lists no host under a tunnelling or a wildcard-DNS service.**
+- **Registration and discoverable settlements take no new listing on a host
+  under a tunnelling or a wildcard-DNS service.**
   `POST /discovery/register` answers `400` with `errorCode`
   `listing_host_tunnel` (`*.trycloudflare.com`, `*.ngrok-free.app`,
   `*.serveousercontent.com`, ...) or `listing_host_wildcard_dns`
@@ -23,7 +24,12 @@
     URL. The settlement itself is unaffected; only the listing is not made. An
     existing listing still counts the settlement.
   - **Unchanged:** a host that spells a public address on any other domain,
-    and a public IP literal.
+    and a public IP literal. Listings imported from feeds (aggregator,
+    crawler) are not judged by this rule.
+  - **`srv.us` joins the tunnelling services of the rules,** with a case in
+    `tests/fixtures/erc8004_agent_uri_cases.json`. It is an SSH tunnel
+    service, and the catalog held 141 listings under it. An ERC-8004
+    `agentUri` on it is refused too (`agent_uri_tunnel`).
   - **Documented** in the OpenAPI description of the route, `/llms-full.txt`
     and `/skill.md`.
 

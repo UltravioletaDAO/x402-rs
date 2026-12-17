@@ -17614,6 +17614,21 @@ mod discovery_handler_tests {
             assert_eq!(body["host"], host, "{url}");
         }
         assert_eq!(registry.count().await, 0);
+
+        // A tunnel URL already held (taken before the rule) gets the same 400,
+        // never the re-registration's answers.
+        let held = "https://armor-cash-wal-absence.trycloudflare.com/v1/x";
+        registry.hold_unchecked(request(held).into_resource()).await;
+        let response = post_discovery_register(State(Arc::clone(&registry)), Json(request(held)))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("response body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(body["errorCode"], "listing_host_tunnel");
+        assert_eq!(registry.count().await, 1, "the held listing stays");
     }
 
     /// A full catalog answers a new URL 409 `catalog_full`, with the limit: a

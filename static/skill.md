@@ -946,8 +946,9 @@ out that host and its subdomains).
 
 `amount` is a string in atomic units (`maxAmountRequired` is accepted as its v1
 spelling); a non-integer amount is a `400`, never a zero. Success is `201` with
-`{"success": true, "url": ...}`. The first refusals carry `error` but no code, so
-branch on the status and on `error`; a re-registration's carry `errorCode` too:
+`{"success": true, "url": ...}`. Every refusal carries `error`; the ones the table
+names with a code (`listing_host_*`, `catalog_full` and a re-registration's) carry
+`errorCode` too, so branch on the status, and on `errorCode` where there is one:
 
 | You see | It means |
 |---|---|

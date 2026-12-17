@@ -101,8 +101,8 @@ variable "task_cpu" {
     `tokio worker threads` in /ecs/facilitator-production; `workers=1` means revert
     this default and task_memory (and production.auto.tfvars) to 1024/2048.
   EOT
-  type    = number
-  default = 512
+  type        = number
+  default     = 512
 }
 
 variable "task_memory" {
@@ -262,8 +262,8 @@ variable "enable_container_insights" {
     HealthyHostCount instead (alerts-imported.tf); tests/scripts/test_ci_cost_defaults.py
     fails if any alarm reads that namespace while this default is false.
   EOT
-  type    = bool
-  default = false
+  type        = bool
+  default     = false
 }
 
 variable "ecr_repository_name" {
@@ -532,21 +532,26 @@ variable "enable_zama" {
 # Rate policy exemptions (decision 144, src/rate_policy.rs)
 # ----------------------------------------------------------------------------
 
-variable "ip_allowlist_secret_name" {
+variable "ip_allowlist_parameter_name" {
   description = <<-EOT
-    Name of the Secrets Manager secret holding the IP allowlist: the client
+    Name of the SSM SecureString parameter holding the IP allowlist: the client
     addresses that skip the per-IP rate policy, as a stack identity does
-    (src/ip_allowlist.rs). Reaches the container as UVD_IP_ALLOWLIST_SECRET;
-    the task re-reads the secret every UVD_IP_ALLOWLIST_REFRESH_SECS (300 by
+    (src/ip_allowlist.rs). Reaches the container as UVD_IP_ALLOWLIST_PARAMETER;
+    the task re-reads the parameter every UVD_IP_ALLOWLIST_REFRESH_SECS (300 by
     default), so a new address needs no deploy.
 
-    Only the NAME lives here. The secret is one for the whole stack, created
-    and loaded by hand outside Terraform (primary in us-east-2, the region
-    this facilitator reads it in); the addresses are never written into this
-    repository, a tfvars file or a log.
+    Only the NAME lives here. The parameter is one for the whole stack, written
+    by hand outside Terraform (decision 144) in each region that reads it, on
+    the aws/ssm key; the addresses are never written into this repository, a
+    tfvars file or a log.
   EOT
   type        = string
-  default     = "uvd/allowlist/home"
+  default     = "/uvd/allowlist/home"
+
+  validation {
+    condition     = startswith(var.ip_allowlist_parameter_name, "/")
+    error_message = "An SSM parameter name with a path starts with '/'."
+  }
 }
 
 variable "stack_key_emporium_loaded" {

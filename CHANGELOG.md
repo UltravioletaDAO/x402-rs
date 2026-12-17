@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.63.1] - 2026-12-19
+
+### IP allowlist
+
+- **The IP allowlist is read from SSM.** The task re-reads the SecureString
+  parameter `UVD_IP_ALLOWLIST_PARAMETER` names (`/uvd/allowlist/home` in
+  production, the stack's one list) instead of the Secrets Manager secret, with
+  the same rules: a parameter that does not exist is an empty list, a read that
+  fails keeps the last list for three reads, and no address ever reaches a log.
+  `UVD_IP_ALLOWLIST_SECRET` is gone.
+  - The task role's `IpAllowlistRead` policy and a statement of its permissions
+    boundary grant `ssm:GetParameter` on that parameter alone. Its key is
+    `aws/ssm`, whose key policy allows decryption through SSM: no KMS grant.
+    The boundary is applied by hand before the deploy.
+  - `aws-sdk-ssm` 1.106 replaces `aws-sdk-secretsmanager`; nothing in the
+    facilitator calls Secrets Manager any more.
+  - A test answers the read from a local stub of SSM: the value, a parameter
+    that does not exist (`None`), and an access denial (a failing read).
+
 ## [2.63.0] - 2026-12-17
 
 ### Alarms

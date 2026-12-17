@@ -897,10 +897,22 @@ resource "aws_iam_policy" "ecs_task_boundary" {
         Resource = local.ecs_task_bucket_arns
       },
       {
+        # The IP allowlist's former secret, until the deploy that reads the parameter below has
+        # rolled: the boundary is applied by hand before that deploy, and the tasks still
+        # running then read the secret. Goes with the Secrets Manager cut.
         Sid      = "IpAllowlistSecret"
         Effect   = "Allow"
         Action   = ["secretsmanager:GetSecretValue"]
-        Resource = "arn:aws:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:${var.ip_allowlist_secret_name}-??????"
+        Resource = "arn:aws:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:uvd/allowlist/home-??????"
+      },
+      {
+        # The IP allowlist parameter, by name. Its key is the AWS-managed aws/ssm, whose key
+        # policy grants decryption through SSM to the account's principals itself: no KMS
+        # grant here.
+        Sid      = "IpAllowlistParameter"
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameter"]
+        Resource = "arn:aws:ssm:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:parameter${var.ip_allowlist_parameter_name}"
       },
       {
         Sid      = "KeysOfThoseStores"
@@ -1130,11 +1142,11 @@ resource "aws_iam_role_policy" "s3_discovery_access" {
 
 # The task reads the IP allowlist itself, at runtime and again every refresh
 # (src/ip_allowlist.rs), so the permission is the TASK role's, not the
-# execution role's. Granted by name -- the six characters Secrets Manager
-# appends to an ARN are matched by `??????` -- because the secret is created by
-# hand outside Terraform (secrets.tf says why), and nothing here waits for it to
+# execution role's. Granted by name, because the parameter is written by hand
+# outside Terraform (secrets.tf says why), and nothing here waits for it to
 # exist. Until this is applied the task answers AccessDenied to itself, logs it
-# without any address, and exempts nobody: it fails closed.
+# without any address, and exempts nobody: it fails closed. Decryption needs no
+# grant: the parameter's key is aws/ssm, whose key policy allows it through SSM.
 resource "aws_iam_role_policy" "ip_allowlist_read" {
   name = "IpAllowlistRead"
   # By name: this policy is in the image deploy's target list (local.ecs_task_role_arn).
@@ -1145,8 +1157,8 @@ resource "aws_iam_role_policy" "ip_allowlist_read" {
     Statement = [
       {
         Effect   = "Allow"
-        Action   = ["secretsmanager:GetSecretValue"]
-        Resource = "arn:aws:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:${var.ip_allowlist_secret_name}-??????"
+        Action   = ["ssm:GetParameter"]
+        Resource = "arn:aws:ssm:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:parameter${var.ip_allowlist_parameter_name}"
       }
     ]
   })
@@ -1734,11 +1746,11 @@ resource "aws_ecs_task_definition" "facilitator" {
           value = "90"
         },
         {
-          # The NAME of the IP allowlist secret, never its contents: the task
+          # The NAME of the IP allowlist parameter, never its contents: the task
           # reads the addresses itself and re-reads them every 300s
           # (src/ip_allowlist.rs, aws_iam_role_policy.ip_allowlist_read).
-          name  = "UVD_IP_ALLOWLIST_SECRET"
-          value = var.ip_allowlist_secret_name
+          name  = "UVD_IP_ALLOWLIST_PARAMETER"
+          value = var.ip_allowlist_parameter_name
         }
         ], local.arc_rpc_environment, var.enable_dx402 ? [
         # ============================================================

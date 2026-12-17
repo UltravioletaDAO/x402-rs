@@ -52,6 +52,7 @@ use crate::types_v2::{DiscoveryMetadata, DiscoveryResource};
 // Compliance module
 use x402_compliance::ComplianceCheckerBuilder;
 
+mod alarm;
 mod blocklist;
 mod caip2;
 mod chain;
@@ -141,6 +142,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_name(env!("CARGO_PKG_NAME"))
         .with_version(version::facilitator_version())
         .register();
+
+    // Alarms are metrics this process publishes (ALARM_METRICS_ENABLED). Started before
+    // the providers, whose startup probes are the first thing that can raise one.
+    alarm::start_from_env().await;
 
     let provider_cache = ProviderCache::from_env().await;
     // Abort if we can't initialise Ethereum providers early

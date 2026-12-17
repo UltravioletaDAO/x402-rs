@@ -551,6 +551,7 @@ impl EvidenceStore for FallbackEvidenceStore {
                     fallback = %self.fallback.backend(),
                     "dx402_primary_store_unavailable -- anchoring to the fallback instead"
                 );
+                crate::alarm::raise(crate::alarm::Alarm::Dx402StoreFallback);
                 self.fallback.put(payment_id, blob, retention).await
             }
         }

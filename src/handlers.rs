@@ -4748,7 +4748,7 @@ where
                         }
                     }
                     Err(e) => {
-                        error!(error = %e, "NEAR escrow verification failed");
+                        error!(error = ?e.to_string(), "NEAR escrow verification failed");
                         AltSchemeOutcome {
                             response: e.into_response(),
                             detail: detail(false, escrow_scheme, Some("near_escrow_error")),
@@ -4921,7 +4921,11 @@ where
     let v1_request = match envelope.to_v1() {
         Ok(v1_req) => v1_req,
         Err(e) => {
-            error!("Failed to convert {} request to v1: {}", format_name, e);
+            error!(
+                "Failed to convert {} request to v1: {:?}",
+                format_name,
+                e.to_string()
+            );
             return (
                 StatusCode::BAD_REQUEST,
                 Json(e.refusal_body(format!("Failed to process {} request: {}", format_name, e))),
@@ -5815,7 +5819,7 @@ where
                         }
                     }
                     Err(e) => {
-                        error!(error = %e, "NEAR escrow settlement failed");
+                        error!(error = ?e.to_string(), "NEAR escrow settlement failed");
                         let category = match &e {
                             FacilitatorLocalError::SettlementUnconfirmed(..) => {
                                 "settlement_unconfirmed"
@@ -6114,8 +6118,9 @@ where
         Ok(v1_req) => v1_req,
         Err(e) => {
             error!(
-                "Failed to convert {} settle request to v1: {}",
-                format_name, e
+                "Failed to convert {} settle request to v1: {:?}",
+                format_name,
+                e.to_string()
             );
             debug!("=== END SETTLE REQUEST DEBUG ===");
             return (
@@ -6668,7 +6673,7 @@ impl IntoResponse for FacilitatorLocalError {
                 // Opaque external error to avoid leaking RPC URLs / revert reasons / API keys
                 // that appear in alloy RpcError messages. Full detail logged server-side.
                 let correlation_id = uuid::Uuid::new_v4();
-                tracing::error!(%correlation_id, error = %e, "ContractCall error");
+                tracing::error!(%correlation_id, error = ?e, "ContractCall error");
                 // This is the generic `post_settle` error path -- the >95%
                 // EIP-3009 traffic, NOT the escrow branch (escrow errors are
                 // `OperatorError`, classified separately at `:2870`/`:3516` and
@@ -6730,7 +6735,7 @@ impl IntoResponse for FacilitatorLocalError {
             }
             FacilitatorLocalError::InvalidAddress(ref e) => {
                 let correlation_id = uuid::Uuid::new_v4();
-                tracing::error!(%correlation_id, error = %e, "InvalidAddress error");
+                tracing::error!(%correlation_id, error = ?e, "InvalidAddress error");
                 (
                     StatusCode::BAD_REQUEST,
                     Json(ErrorResponse {
@@ -6849,7 +6854,7 @@ impl IntoResponse for FacilitatorLocalError {
             }
             FacilitatorLocalError::Other(ref e) => {
                 let correlation_id = uuid::Uuid::new_v4();
-                tracing::error!(%correlation_id, error = %e, "Other facilitator error");
+                tracing::error!(%correlation_id, error = ?e, "Other facilitator error");
                 (
                     StatusCode::BAD_REQUEST,
                     Json(ErrorResponse {
@@ -12982,6 +12987,7 @@ async fn run_solana_registration(
                 required_sol = %mint::lamports_to_sol_string(funds.required_lamports),
                 "solana_mint_fee_payer_insufficient"
             );
+            crate::alarm::raise(crate::alarm::Alarm::SolanaMintFeePayerDry);
             return solana_mint_response(
                 network,
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -18075,6 +18081,41 @@ mod settle_idempotency_tests {
         .to_string();
         let mut escrow: serde_json::Value = serde_json::from_str(&escrow_body(7)).unwrap();
         escrow["paymentRequirements"]["network"] = CATALOG_NEAR_LIMIT.into();
+        // The upstream v2 body, read as the nested x402r shape: a field of its
+        // authorization that does not parse is named by the conversion error.
+        let exact = serde_json::json!({
+            "scheme": "exact", "network": "eip155:8453",
+            "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "amount": "1000000",
+            "payTo": "0xabcdef0123456789abcdef0123456789abcdef01", "maxTimeoutSeconds": 60,
+            "extra": { "name": "USD Coin", "version": "2" },
+        });
+        let nested = serde_json::json!({
+            "x402Version": 2,
+            "paymentPayload": {
+                "x402Version": 2,
+                "resource": {
+                    "url": "https://seller.example/item",
+                    "description": "one item",
+                    "mimeType": "application/json",
+                },
+                "accepted": exact,
+                "payload": {
+                    "authorization": {
+                        "from": CATALOG_NEAR_LIMIT,
+                        "to": "0xabcdef0123456789abcdef0123456789abcdef01",
+                        "value": "1000000",
+                        "validAfter": "0",
+                        "validBefore": "1900000000",
+                        "nonce": format!("0x{}", "ab".repeat(32)),
+                    },
+                    "signature": format!("0x{}", "11".repeat(65)),
+                },
+            },
+            "paymentRequirements": exact,
+        })
+        .to_string();
+        let nested_verify = post("/verify", nested.clone()).await;
+        let nested_settle = post("/settle", nested).await;
         let upto_verify = post("/verify", upto).await;
         let escrow_verify = post("/verify", escrow.to_string()).await;
         let _ = post_keyed("/settle", BODY.to_string(), Some(CATALOG_NEAR_LIMIT)).await;
@@ -18086,6 +18127,8 @@ mod settle_idempotency_tests {
         assert_eq!(settle, StatusCode::BAD_REQUEST);
         assert!(upto_verify.is_client_error() || upto_verify.is_server_error());
         assert!(escrow_verify.is_client_error() || escrow_verify.is_server_error());
+        assert_eq!(nested_verify, StatusCode::BAD_REQUEST);
+        assert_eq!(nested_settle, StatusCode::BAD_REQUEST);
         let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         for exercised in [
             "Received payload",
@@ -18093,6 +18136,8 @@ mod settle_idempotency_tests {
             "Upto verification failed",
             "Escrow verification failed",
             "idempotency_key",
+            "request to v1",
+            "settle request to v1",
         ] {
             assert!(log.contains(exercised), "{exercised} not logged:\n{log}");
         }
@@ -20025,7 +20070,7 @@ mod settle_idempotency_tests {
         /// The node takes the transaction and answers `nonce too low`, as a
         /// node does once it holds it (or a second node behind the same
         /// balancer does): the send signs no second release under the next
-        /// nonce, which would move the amount twice. One transaction, named.
+        /// nonce. One transaction, named.
         #[tokio::test]
         async fn a_nonce_error_from_the_node_that_took_a_release_signs_no_second_one() {
             let (first, gateway) = left_then_replayed_through(

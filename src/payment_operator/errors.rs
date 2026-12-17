@@ -78,7 +78,7 @@ pub enum OperatorError {
     /// built without a [`BroadcastWitness`](crate::chain::evm::BroadcastWitness).
     /// Refused before anything is signed: a send without a witness is signed
     /// again under the next nonce after a nonce error, and every operator call
-    /// but `authorize` moves escrowed funds the chain would move twice.
+    /// but `authorize` moves escrowed funds, so it is sent with one.
     #[error("operator call {selector} needs a broadcast witness; nothing was sent")]
     WitnessRequired { selector: String },
 

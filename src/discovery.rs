@@ -2386,6 +2386,7 @@ impl DiscoveryRegistry {
                 "{}: refused a registration, the catalog is full",
                 crate::discovery_config::CATALOG_NEAR_LIMIT
             );
+            crate::alarm::raise(crate::alarm::Alarm::DiscoveryCatalogNearLimit);
             return Err(DiscoveryError::CatalogFull { limit });
         }
 
@@ -2412,6 +2413,7 @@ impl DiscoveryRegistry {
                 "{}: the catalog holds 80 percent or more of the listings it takes",
                 crate::discovery_config::CATALOG_NEAR_LIMIT
             );
+            crate::alarm::raise(crate::alarm::Alarm::DiscoveryCatalogNearLimit);
         }
 
         // Persist asynchronously
@@ -3464,6 +3466,7 @@ impl DiscoveryRegistry {
                     "{}: no listing from this settlement, the catalog is full",
                     crate::discovery_config::CATALOG_NEAR_LIMIT
                 );
+                crate::alarm::raise(crate::alarm::Alarm::DiscoveryCatalogNearLimit);
                 return Ok(false);
             }
 

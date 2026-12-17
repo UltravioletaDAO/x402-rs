@@ -880,6 +880,7 @@ jobs:
             -target=aws_dynamodb_table.hedera_settlements \
             -target=aws_iam_role_policy.hedera_settlement_access \
             -target=aws_iam_role_policy.ip_allowlist_read \
+            -target=aws_iam_role_policy.alarm_metrics_publish \
             -target=aws_iam_role_policy.secrets_access \
             -target=aws_ecs_task_definition.facilitator \
             -target=aws_ecs_service.facilitator \
@@ -995,7 +996,9 @@ jobs:
             -target=aws_cloudwatch_metric_alarm.receipt_store_dynamodb_errors \
             -target=aws_cloudwatch_metric_alarm.receipt_store_latency \
             -target=aws_cloudwatch_log_metric_filter.discovery_catalog_near_limit \
-            -target=aws_cloudwatch_metric_alarm.discovery_catalog_near_limit
+            -target=aws_cloudwatch_metric_alarm.discovery_catalog_near_limit \
+            -target=aws_cloudwatch_metric_alarm.published \
+            -target=aws_cloudwatch_metric_alarm.alarm_heartbeat_missing
 
       # The wait and the health check run whenever the image apply RAN, even if it or a
       # step after it failed. Skipping the two leaves a service that may already have

@@ -79,6 +79,7 @@ fn log_mismatch(network: Network, expected: u64, actual: u64) {
         "[FAIL] evm_rpc_chain_id_mismatch: the RPC answers for another chain; \
          {network} stays served and its payments fail until the RPC or the declared id is fixed"
     );
+    crate::alarm::raise(crate::alarm::Alarm::NetworkStartupProbe);
 }
 
 /// Check every configured EVM network once, in the background, and log each
@@ -126,6 +127,7 @@ pub fn spawn(providers: Arc<ProviderCache>) {
                             "[WARN] arc_rpc_chain_id_unverified: the RPC did not answer \
                              eth_chainId in time; {network} is served and asked again"
                         );
+                        crate::alarm::raise(crate::alarm::Alarm::NetworkStartupProbe);
                     } else {
                         tracing::warn!(
                             %network,

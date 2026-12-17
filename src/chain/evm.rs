@@ -280,6 +280,7 @@ where
                     ceiling,
                     "ERC-8004 write above its gas ceiling; call not sent, no nonce consumed"
                 );
+                crate::alarm::raise(crate::alarm::Alarm::GasCeilingRefusal);
                 return Err(EstimatedSendError::GasOverLimit {
                     estimated: gas,
                     ceiling,
@@ -1399,6 +1400,7 @@ impl EvmProvider {
                             ceiling,
                             "Gas estimate above the ceiling for this call; not sent, no nonce consumed"
                         );
+                        crate::alarm::raise(crate::alarm::Alarm::GasCeilingRefusal);
                         return Err(FacilitatorLocalError::GasOverLimit {
                             network: self.chain.network,
                             estimated: gas,
@@ -1658,6 +1660,12 @@ impl EvmProvider {
                         }
                     }
 
+                    // The chain is behind this signer's counter: the alarm counts
+                    // these refusals, from the node's answer, never from a log line.
+                    if is_nonce_too_high(&error_str) {
+                        crate::alarm::raise(crate::alarm::Alarm::EvmNonceDesync);
+                    }
+
                     // A transaction the node refused before it ever entered the
                     // mempool consumed no nonce on-chain, so hand ours back
                     // instead of leaving a gap the whole signer queues behind.
@@ -1740,12 +1748,11 @@ impl EvmProvider {
                     }
 
                     // A send that reports what it let out (`witness`) is an
-                    // escrow `release` or `refundInEscrow`: a call the chain
-                    // can carry out twice, a partial release moving its amount
-                    // again. Once an attempt of it may be in a node's hands, a
-                    // nonce error can come from that very node holding it, so
-                    // it is never signed again under another nonce: the caller
-                    // gets the one transaction to look up.
+                    // escrow `release` or `refundInEscrow`. Once an attempt of
+                    // it may be in a node's hands, a nonce error can come from
+                    // that very node holding it, so it is never signed again
+                    // under another nonce: the caller gets the one transaction
+                    // to look up.
                     if is_nonce_error(&error_str)
                         && witness.as_ref().is_some_and(|w| !w.nothing_left())
                     {

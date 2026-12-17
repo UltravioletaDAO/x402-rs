@@ -1700,10 +1700,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "aws-sdk-secretsmanager"
-version = "1.101.0"
+name = "aws-sdk-ssm"
+version = "1.106.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59a525ad948df2cc742875ec9b5768c70ba8089564efcef6844ef7c37abdea10"
+checksum = "02c8deffb8e0e7b8729b8b6ed9010c99cb10c61f01aaca86a8f3771cbf94cfcf"
 dependencies = [
  "aws-credential-types",
  "aws-runtime",
@@ -15456,7 +15456,7 @@ dependencies = [
  "aws-sdk-cloudwatch",
  "aws-sdk-dynamodb",
  "aws-sdk-s3",
- "aws-sdk-secretsmanager",
+ "aws-sdk-ssm",
  "axum 0.8.8",
  "base64 0.22.1",
  "bcs",

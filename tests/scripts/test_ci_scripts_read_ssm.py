@@ -108,9 +108,6 @@ EXEMPT: dict[str, tuple[str, object]] = {
     ".claude/skills/rpc-health/scripts/swap_secret_rpc.py": (
         "keeps the RPC bundle the balances Lambda reads in step, until the Lambda reads SSM",
         Live({"facilitator-rpc-mainnet", "facilitator-rpc-testnet", "facilitator-bazaar-admin-token"})),
-    "Cargo.toml": ("aws-sdk-secretsmanager, for src/ip_allowlist.rs until it reads SSM", set()),
-    "src/ip_allowlist.rs": ("reads uvd/allowlist/home from Secrets Manager until it reads SSM", set()),
-    "src/main.rs": ("starts the IP allowlist above", set()),
     "tests/scripts/test_ci_bazaar_token.py": (
         "asserts no Terraform secret holds the bazaar token; calls nothing",
         {"facilitator-bazaar-admin-token", "facilitator-bazaar-admin-token-old"}),

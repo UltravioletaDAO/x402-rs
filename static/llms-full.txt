@@ -1279,7 +1279,7 @@ out that host and its subdomains).
 `amount` is a string in atomic units (`maxAmountRequired` is accepted as its v1
 spelling); a non-integer amount is a `400`, never a zero. Success is `201` with
 `{"success": true, "url": ...}`. Every refusal carries `error`; the ones the table
-names with a code (`listing_host_*`, `catalog_full` and a re-registration's) carry
+names with a code (`listing_host_*`, `catalog_full`, the listing limits and a re-registration's) carry
 `errorCode` too, so branch on the status, and on `errorCode` where there is one:
 
 | You see | It means |
@@ -1295,6 +1295,7 @@ names with a code (`listing_host_*`, `catalog_full` and a re-registration's) car
 | `409` `reregistration_listing_held` | the health prober holds the listing; only two clean probes in a row lift a hold |
 | `409` `reregistration_feed_copy` | the listing is a copy from a feed (`source` `aggregated` or `crawled`): its terms follow that source, so change them there |
 | `409` `catalog_full` | a new URL while the catalog holds `catalog.maxRegistered` listings of `GET /discovery/config` (`limit` in the body); a URL already listed is still re-registered as below |
+| `409` `host_listing_limit` / `payto_listing_limit` | a new URL on a host that already holds `catalog.maxRegisteredPerHost` listings, or paying a recipient already paid by `catalog.maxRegisteredPerPayTo` listings, of `GET /discovery/config` (`host` or `payTo`, and `limit`, in the body); nothing listed is removed, and a URL already listed is still re-registered as below |
 | `422` `reregistration_no_live_402` | already listed, and the URL did not answer with a readable 402 offering a payment (`reregistration_live_402_conflict`: its `PAYMENT-REQUIRED` header and its body quote the same offer at different amounts) |
 | `429` | registration has its own, much slower bucket (see `/auth.md`); `reregistration_too_soon` is one re-registration per URL per `registration.reregisterCooldownSeconds` of `GET /discovery/config` |
 

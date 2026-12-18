@@ -182,15 +182,30 @@ fn intents() -> (Vec<Intent>, Vec<(String, String)>) {
 /// verified alive. A router querying the curated bazaar sees these and only
 /// these; the benchmark measures over them.
 async fn registry() -> DiscoveryRegistry {
-    let registry = DiscoveryRegistry::new();
-    for r in exposed_catalog() {
+    registry_with(Vec::new()).await
+}
+
+/// Register `listings` with the per-host and per-recipient listing limits off:
+/// the fixture is a snapshot of the production catalog taken before them, and
+/// it holds hosts past the default (`tenjin.blog`). It is loaded as production
+/// holds it; the limits themselves are tested in `src/discovery.rs`.
+async fn register_as_held(registry: &DiscoveryRegistry, listings: Vec<DiscoveryResource>) {
+    const LIMITS: [&str; 2] = [
+        "DISCOVERY_MAX_REGISTERED_PER_HOST",
+        "DISCOVERY_MAX_REGISTERED_PER_PAYTO",
+    ];
+    for var in LIMITS {
+        std::env::set_var(var, "0");
+    }
+    for r in listings {
         registry
             .register(r)
             .await
             .expect("fixture listing registers");
     }
-    expose_all(&registry).await;
-    registry
+    for var in LIMITS {
+        std::env::remove_var(var);
+    }
 }
 
 /// Mark every held listing verified alive -- a readable 402 to the request its
@@ -756,12 +771,11 @@ fn taking(mut r: DiscoveryResource, method: &str, fields: &[&str]) -> DiscoveryR
 /// The exposed fixture catalog plus `extra`, every listing verified alive.
 async fn registry_with(extra: Vec<DiscoveryResource>) -> DiscoveryRegistry {
     let registry = DiscoveryRegistry::new();
-    for r in exposed_catalog().into_iter().chain(extra) {
-        registry
-            .register(r)
-            .await
-            .expect("fixture listing registers");
-    }
+    register_as_held(
+        &registry,
+        exposed_catalog().into_iter().chain(extra).collect(),
+    )
+    .await;
     expose_all(&registry).await;
     registry
 }

@@ -290,7 +290,42 @@ resource "aws_cloudwatch_metric_alarm" "chain_rpc_unreachable" {
   }
 }
 
+# The balances Lambda reads its premium RPCs from SSM (/facilitator/rpc-mainnet/<network>,
+# lambda/balances/handler.py). A refused or failed read is only a log line there: every network
+# falls back to its public RPC and robinhood, with no public fallback, goes unmeasured, and no
+# chain alarm above fires for that. The Lambda counts the networks whose RPC it could not load
+# (PrivateRpcsMissing, 0 when the read works); two readings in a row above 0 page.
+resource "aws_cloudwatch_metric_alarm" "balances_private_rpcs_missing" {
+  alarm_name          = "facilitator-${var.environment}-balances-private-rpcs-missing"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 2
+  datapoints_to_alarm = 2
+  metric_name         = "PrivateRpcsMissing"
+  namespace           = "Facilitator/Chains"
+  period              = 900
+  statistic           = "Minimum"
+  threshold           = 1
+  alarm_description = join(" ", [
+    "The balances Lambda could not load the premium RPC of one or more networks from SSM",
+    "(/facilitator/rpc-mainnet/<network>): its role's policy or the key refused the read, or",
+    "a parameter is missing. Those networks read public RPCs; robinhood is not measured. The",
+    "Lambda log says 'Error reading /facilitator/rpc-mainnet/' with the error code.",
+  ])
+
+  # The Lambda's silence is chain_rpc_unreachable's to report (missing data breaches there).
+  treat_missing_data = "missing"
+
+  alarm_actions = [aws_sns_topic.alerts.arn]
+  ok_actions    = [aws_sns_topic.alerts.arn]
+
+  tags = {
+    Name        = "facilitator-${var.environment}-balances-private-rpcs-missing"
+    Environment = var.environment
+  }
+}
+
 # A chain that still answers but cannot pay for gas. This is the Celo alarm.
+
 resource "aws_cloudwatch_metric_alarm" "chain_balance_low" {
   for_each = local.monitored_chains
 

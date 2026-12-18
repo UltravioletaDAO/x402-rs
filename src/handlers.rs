@@ -3390,6 +3390,17 @@ fn discovery_error_response(error: DiscoveryError) -> Response {
             })),
         )
             .into_response(),
+        DiscoveryError::ListingHostRefused { host, refusal } => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "Invalid URL",
+                "errorCode": refusal.code(),
+                "host": host,
+                "details": refusal.explain(),
+                "hint": "The catalog lists services on a domain their seller holds. Tunnelling services (trycloudflare.com, ngrok, serveo, ...) and wildcard-DNS services (sslip.io, nip.io, ...) are not listed."
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -17555,6 +17566,69 @@ mod discovery_handler_tests {
         let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         assert!(log.contains("Registering new resource"), "{log}");
         assert!(!log.contains(CATALOG_NEAR_LIMIT), "{log}");
+    }
+
+    /// A tunnelling or wildcard-DNS host answers 400 with its `errorCode` and
+    /// the host, and nothing is held.
+    #[tokio::test]
+    async fn a_tunnel_or_wildcard_dns_host_answers_400_with_its_code() {
+        let request = |url: &str| -> RegisterResourceRequest {
+            serde_json::from_value(json!({
+                "url": url,
+                "type": "http",
+                "description": "a listing",
+                "accepts": [{
+                    "scheme": "exact",
+                    "network": "eip155:8453",
+                    "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                    "amount": "1000",
+                    "payTo": "0xe4dc963c56979E0260fc146b87eE24F18220e545",
+                    "maxTimeoutSeconds": 60
+                }]
+            }))
+            .expect("a registration request")
+        };
+        let registry = Arc::new(DiscoveryRegistry::new());
+        for (url, host, code) in [
+            (
+                "https://parker-reader-ebony-reveal.trycloudflare.com/v1/x",
+                "parker-reader-ebony-reveal.trycloudflare.com",
+                "listing_host_tunnel",
+            ),
+            (
+                "https://api.50-6-21-132.sslip.io/x",
+                "api.50-6-21-132.sslip.io",
+                "listing_host_wildcard_dns",
+            ),
+        ] {
+            let response =
+                post_discovery_register(State(Arc::clone(&registry)), Json(request(url)))
+                    .await
+                    .into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{url}");
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("response body");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+            assert_eq!(body["errorCode"], code, "{url}");
+            assert_eq!(body["host"], host, "{url}");
+        }
+        assert_eq!(registry.count().await, 0);
+
+        // A tunnel URL already held (taken before the rule) gets the same 400,
+        // never the re-registration's answers.
+        let held = "https://armor-cash-wal-absence.trycloudflare.com/v1/x";
+        registry.hold_unchecked(request(held).into_resource()).await;
+        let response = post_discovery_register(State(Arc::clone(&registry)), Json(request(held)))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("response body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(body["errorCode"], "listing_host_tunnel");
+        assert_eq!(registry.count().await, 1, "the held listing stays");
     }
 
     /// A full catalog answers a new URL 409 `catalog_full`, with the limit: a

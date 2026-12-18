@@ -47,10 +47,18 @@ static RULES: Lazy<Rules> = Lazy::new(|| {
 });
 
 /// The wildcard-DNS services of the rules (`nip.io`, `sslip.io`, ...): they
-/// answer a name that spells an address with that address. The Bazaar's
-/// outbound guard reads the same list (`discovery_security::refuse_host`).
+/// answer a name that spells an address with that address. The Bazaar reads
+/// the same list, in its outbound guard (`discovery_security::refuse_host`)
+/// and for the hosts it lists (`discovery_security::refuse_listing_host`).
 pub(crate) fn wildcard_dns_domains() -> &'static [String] {
     &RULES.wildcard_dns_domains
+}
+
+/// The tunnelling services of the rules (`trycloudflare.com`, `ngrok-free.app`,
+/// ...). The Bazaar refuses to list a host under them
+/// (`discovery_security::refuse_listing_host`).
+pub(crate) fn tunnel_domains() -> &'static [String] {
+    &RULES.tunnel_domains
 }
 
 /// One rule an `agentUri` breaks.

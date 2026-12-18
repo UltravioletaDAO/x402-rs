@@ -1278,12 +1278,14 @@ out that host and its subdomains).
 
 `amount` is a string in atomic units (`maxAmountRequired` is accepted as its v1
 spelling); a non-integer amount is a `400`, never a zero. Success is `201` with
-`{"success": true, "url": ...}`. The first refusals carry `error` but no code, so
-branch on the status and on `error`; a re-registration's carry `errorCode` too:
+`{"success": true, "url": ...}`. Every refusal carries `error`; the ones the table
+names with a code (`listing_host_*`, `catalog_full` and a re-registration's) carry
+`errorCode` too, so branch on the status, and on `errorCode` where there is one:
 
 | You see | It means |
 |---|---|
 | `400` `Invalid URL` | not http(s), credentials in the URL, a private, loopback or link-local IP literal (IPv6 included), a host name that spells one (`10.11.12.13.nip.io`), or a host under a DNS-rebinding service |
+| `400` `listing_host_tunnel` / `listing_host_wildcard_dns` | the URL's host is under a tunnelling service (`*.trycloudflare.com`, `*.ngrok-free.app`, `*.serveousercontent.com`, ...) or a wildcard-DNS service (`*.sslip.io`, `*.nip.io`, ...), new URL or re-registration alike: list the service on a domain you hold (`host` in the body) |
 | `400` `Invalid resource type` | `type` must be `http`, `mcp` or `a2a` (`facilitator` also exists, and is the only type allowed an empty `accepts`) |
 | `400` `No payment methods specified` | `accepts` is empty |
 | `200` `"updated": true` | the URL was already listed and its live 402 makes every offer you submitted at the amount you submitted, and no offer the listing declares that you left out: the listing now carries your offers as the 402 makes them (their `extra` and `maxTimeoutSeconds` too) -- a new amount, an option the 402 no longer makes dropped, an offer moved to another network for the same `payTo` -- and keeps its own description, `metadata` and `extensions`, which a re-registration does not read (`"updated": false` when the terms were already these) |

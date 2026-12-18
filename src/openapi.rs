@@ -2890,7 +2890,10 @@ here.
 
 Groups follow what each one costs: `catalog` (how many aggregated records are held,
 `maxRegistered` -- how many listings in all before `POST /discovery/register` takes no new URL
-(`409`, `catalog_full`; `0` is no limit) --, how many are taken from one source per cycle, and
+(`409`, `catalog_full`; `0` is no limit) --, `maxRegisteredPerHost` and `maxRegisteredPerPayTo` --
+how many listings one host may hold, and how many may pay one recipient, before a new URL on it is
+refused (`409`, `host_listing_limit` / `payto_listing_limit`; `0` is no limit) --, how many are
+taken from one source per cycle, and
 `maxPerHost` -- `maxHostSharePercent` of `maxResources`, never
 fewer than 50, null when the share is off: when a full catalog has to make room, copies that are
 not verified alive go before any that are, and within each a host's aggregated copies beyond that
@@ -3199,6 +3202,12 @@ refuse, and the settlement itself is unaffected.
 `catalog.maxRegistered` listings and takes no new URL until it holds fewer. A URL already in it is
 still re-registered as below.
 
+**Listing limits (409, `host_listing_limit` / `payto_listing_limit`):** the URL's host already
+holds `catalog.maxRegisteredPerHost` listings, or a recipient its offers pay is already paid by
+`catalog.maxRegisteredPerPayTo` listings (`0` is no limit). The body names the `host` or the
+`payTo` and the `limit`. Nothing held is removed for it, and a URL already in the catalog is still
+re-registered as below.
+
 An unreadable amount is a `400`. It is never accepted and stored as zero, which would publish
 your endpoint as free.
 
@@ -3292,7 +3301,7 @@ does that.
             })
         ),
         (status = 400, description = "Validation failure (bad scheme, URL userinfo, a host that is or spells a private/metadata address, a DNS-rebinding host, empty accepts), or a host under a tunnelling or wildcard-DNS service (listing_host_tunnel, listing_host_wildcard_dns)", body = Object),
-        (status = 409, description = "Already registered, and this re-registration does not match the URL's live 402, leaves out an offer it still makes, would change who is paid, or is of a listing the prober holds or copied from a feed (errorCode); or a new URL while the catalog holds catalog.maxRegistered listings (catalog_full, GET /discovery/config)", body = Object),
+        (status = 409, description = "Already registered, and this re-registration does not match the URL's live 402, leaves out an offer it still makes, would change who is paid, or is of a listing the prober holds or copied from a feed (errorCode); or a new URL while the catalog holds catalog.maxRegistered listings (catalog_full, GET /discovery/config), or while its host or a recipient it pays is at its listing limit (host_listing_limit, payto_listing_limit)", body = Object),
         (status = 422, description = "Already registered, and the URL did not answer with a readable 402 (reregistration_no_live_402), or its header and body quote the same offer at different amounts (reregistration_live_402_conflict)", body = Object),
         (status = 429, description = "Rate limited (roughly 5 requests per minute per IP), or the URL was re-registered inside its cooldown (reregistration_too_soon)", body = Object)
     )

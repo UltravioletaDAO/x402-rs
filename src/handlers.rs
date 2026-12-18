@@ -3390,6 +3390,28 @@ fn discovery_error_response(error: DiscoveryError) -> Response {
             })),
         )
             .into_response(),
+        DiscoveryError::HostListingLimit { host, limit } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "Host listing limit",
+                "errorCode": "host_listing_limit",
+                "host": host,
+                "limit": limit,
+                "hint": "One host takes at most this many listings (GET /discovery/config, catalog.maxRegisteredPerHost). A URL already listed can still be re-registered."
+            })),
+        )
+            .into_response(),
+        DiscoveryError::PayToListingLimit { pay_to, limit } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "Recipient listing limit",
+                "errorCode": "payto_listing_limit",
+                "payTo": pay_to,
+                "limit": limit,
+                "hint": "One recipient is paid by at most this many listings (GET /discovery/config, catalog.maxRegisteredPerPayTo). A URL already listed can still be re-registered."
+            })),
+        )
+            .into_response(),
         DiscoveryError::ListingHostRefused { host, refusal } => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -17566,6 +17588,71 @@ mod discovery_handler_tests {
         let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         assert!(log.contains("Registering new resource"), "{log}");
         assert!(!log.contains(CATALOG_NEAR_LIMIT), "{log}");
+    }
+
+    /// A host or a recipient at its listing limit answers a new URL 409 with
+    /// its `errorCode`, what is at the limit, and the limit.
+    #[tokio::test]
+    async fn a_listing_limit_answers_409_with_its_code() {
+        let request = |url: &str, pay_to: &str| -> RegisterResourceRequest {
+            serde_json::from_value(json!({
+                "url": url,
+                "type": "http",
+                "description": "a listing",
+                "accepts": [{
+                    "scheme": "exact",
+                    "network": "eip155:8453",
+                    "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                    "amount": "1000",
+                    "payTo": pay_to,
+                    "maxTimeoutSeconds": 60
+                }]
+            }))
+            .expect("a registration request")
+        };
+        let body = |response: Response| async move {
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("response body");
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("json body")
+        };
+        let a = "0xe4dc963c56979E0260fc146b87eE24F18220e545";
+        let b = "0x1234567890123456789012345678901234567890";
+        std::env::set_var("DISCOVERY_MAX_REGISTERED_PER_HOST", "1");
+        std::env::set_var("DISCOVERY_MAX_REGISTERED_PER_PAYTO", "1");
+        let registry = Arc::new(DiscoveryRegistry::new());
+        let first = post_discovery_register(
+            State(Arc::clone(&registry)),
+            Json(request("https://seller.example/r", a)),
+        )
+        .await
+        .into_response();
+        let same_host = post_discovery_register(
+            State(Arc::clone(&registry)),
+            Json(request("https://seller.example/s", b)),
+        )
+        .await
+        .into_response();
+        let same_pay_to = post_discovery_register(
+            State(Arc::clone(&registry)),
+            Json(request("https://another.example/r", a)),
+        )
+        .await
+        .into_response();
+        std::env::remove_var("DISCOVERY_MAX_REGISTERED_PER_HOST");
+        std::env::remove_var("DISCOVERY_MAX_REGISTERED_PER_PAYTO");
+
+        assert_eq!(first.status(), StatusCode::CREATED);
+        assert_eq!(same_host.status(), StatusCode::CONFLICT);
+        let host = body(same_host).await;
+        assert_eq!(host["errorCode"], "host_listing_limit");
+        assert_eq!(host["host"], "seller.example");
+        assert_eq!(host["limit"], 1);
+        assert_eq!(same_pay_to.status(), StatusCode::CONFLICT);
+        let pay_to = body(same_pay_to).await;
+        assert_eq!(pay_to["errorCode"], "payto_listing_limit");
+        assert_eq!(pay_to["limit"], 1);
+        assert_eq!(registry.count().await, 1);
     }
 
     /// A tunnelling or wildcard-DNS host answers 400 with its `errorCode` and

@@ -102,6 +102,16 @@ pub enum DiscoveryError {
     #[error("The catalog is full: it holds {limit} listings and takes no new URL")]
     CatalogFull { limit: usize },
 
+    /// The URL's host already holds as many listings as one host may
+    /// ([`crate::discovery_config::max_registered_per_host`]).
+    #[error("The host {host} holds {limit} listings and takes no new URL")]
+    HostListingLimit { host: String, limit: usize },
+
+    /// A recipient the listing pays is already paid by as many listings as one
+    /// recipient may be ([`crate::discovery_config::max_registered_per_pay_to`]).
+    #[error("The recipient {pay_to} is paid by {limit} listings and takes no new URL")]
+    PayToListingLimit { pay_to: String, limit: usize },
+
     /// The URL's host is one the catalog does not list
     /// ([`crate::discovery_security::refuse_listing_host`]).
     #[error("URL host {host}: {}", refusal.explain())]
@@ -109,6 +119,48 @@ pub enum DiscoveryError {
         host: String,
         refusal: crate::discovery_security::ListingHostRefusal,
     },
+}
+
+/// Why a NEW listing would take its host or one of its recipients past its
+/// limit, if it would ([`crate::discovery_config::max_registered_per_host`],
+/// [`crate::discovery_config::max_registered_per_pay_to`]). Counts every
+/// listing `held`, whatever its source or state, as the catalog limit does,
+/// and hosts by [`host_key`], as the catalog's own per-host share does; one
+/// pass over the catalog per limit, under the write guard the caller already
+/// holds.
+fn listing_quota_refusal(
+    held: &HashMap<String, DiscoveryResource>,
+    new: &DiscoveryResource,
+) -> Option<DiscoveryError> {
+    let per_host = crate::discovery_config::max_registered_per_host();
+    if per_host > 0 {
+        let host = host_key(&new.url);
+        let on_host = held.values().filter(|r| host_key(&r.url) == host).count();
+        if on_host >= per_host {
+            return Some(DiscoveryError::HostListingLimit {
+                host,
+                limit: per_host,
+            });
+        }
+    }
+    let per_pay_to = crate::discovery_config::max_registered_per_pay_to();
+    if per_pay_to > 0 {
+        let recipients: std::collections::HashSet<&crate::types::MixedAddress> =
+            new.accepts.iter().map(|a| &a.pay_to).collect();
+        for pay_to in recipients {
+            let paying = held
+                .values()
+                .filter(|r| r.accepts.iter().any(|a| &a.pay_to == pay_to))
+                .count();
+            if paying >= per_pay_to {
+                return Some(DiscoveryError::PayToListingLimit {
+                    pay_to: pay_to.to_string(),
+                    limit: per_pay_to,
+                });
+            }
+        }
+    }
+    None
 }
 
 /// How a bulk import treats incoming resources.
@@ -2408,6 +2460,13 @@ impl DiscoveryRegistry {
             return Err(DiscoveryError::CatalogFull { limit });
         }
 
+        // A new URL only while its host and its recipients have room: one
+        // registrant does not fill the catalog by itself.
+        if let Some(refusal) = listing_quota_refusal(&resources, &resource) {
+            info!(url = %url_key, error = %refusal, "refused a registration past a listing limit");
+            return Err(refusal);
+        }
+
         info!(
             url = %url_key,
             resource_type = %resource.resource_type,
@@ -3497,6 +3556,14 @@ impl DiscoveryRegistry {
                     url = %url_key,
                     error = %e,
                     "no listing from this settlement: the registration rules refuse it"
+                );
+                return Ok(false);
+            }
+            if let Some(refusal) = listing_quota_refusal(&resources, &resource) {
+                info!(
+                    url = %url_key,
+                    error = %refusal,
+                    "no listing from this settlement: past a listing limit"
                 );
                 return Ok(false);
             }
@@ -5772,6 +5839,170 @@ mod tests {
         assert_eq!(registry.count().await, 1);
     }
 
+    /// Runs `body` with the two listing limits set, and clears them after.
+    async fn with_listing_limits<F, Fut>(per_host: &str, per_pay_to: &str, body: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        std::env::set_var("DISCOVERY_MAX_REGISTERED_PER_HOST", per_host);
+        std::env::set_var("DISCOVERY_MAX_REGISTERED_PER_PAYTO", per_pay_to);
+        body().await;
+        std::env::remove_var("DISCOVERY_MAX_REGISTERED_PER_HOST");
+        std::env::remove_var("DISCOVERY_MAX_REGISTERED_PER_PAYTO");
+    }
+
+    /// `test_resource` on another recipient.
+    fn paying(url: &str, pay_to: &str) -> DiscoveryResource {
+        let mut resource = create_test_resource(url, None);
+        resource.accepts[0].pay_to = MixedAddress::Evm(pay_to.parse().unwrap());
+        resource
+    }
+
+    /// A host at its limit takes no new URL; another host does, and a URL the
+    /// host already holds still reaches the re-registration flow.
+    #[tokio::test]
+    async fn a_host_at_its_listing_limit_takes_no_new_url() {
+        with_listing_limits("2", "0", || async {
+            let registry = DiscoveryRegistry::new();
+            for url in ["https://seller.example/a", "https://SELLER.example./b"] {
+                registry
+                    .register(create_test_resource(url, None))
+                    .await
+                    .unwrap();
+            }
+            for url in ["https://seller.example/c", "https://seller.example:8443/d"] {
+                match registry.register(create_test_resource(url, None)).await {
+                    Err(DiscoveryError::HostListingLimit { host, limit }) => {
+                        assert_eq!((host.as_str(), limit), ("seller.example", 2), "{url}")
+                    }
+                    other => panic!("{url} must be refused at the host limit, got {other:?}"),
+                }
+            }
+            assert!(
+                matches!(
+                    registry
+                        .register(create_test_resource("https://seller.example/a", None))
+                        .await,
+                    Err(DiscoveryError::AlreadyExists(_))
+                ),
+                "a held URL is still re-registered"
+            );
+            registry
+                .register(create_test_resource("https://other.example/a", None))
+                .await
+                .unwrap();
+            assert_eq!(registry.count().await, 3);
+        })
+        .await;
+    }
+
+    /// A recipient at its limit is paid by no new listing, whatever the host;
+    /// one EVM address in two spellings is one recipient, and another
+    /// recipient is not held to it.
+    #[tokio::test]
+    async fn a_recipient_at_its_listing_limit_takes_no_new_url() {
+        with_listing_limits("0", "2", || async {
+            let registry = DiscoveryRegistry::new();
+            let mixed = "0xe4dc963c56979E0260fc146b87eE24F18220e545";
+            let lower = "0xe4dc963c56979e0260fc146b87ee24f18220e545";
+            registry
+                .register(paying("https://one.example/x", mixed))
+                .await
+                .unwrap();
+            registry
+                .register(paying("https://two.example/x", lower))
+                .await
+                .unwrap();
+            match registry
+                .register(paying("https://three.example/x", mixed))
+                .await
+            {
+                Err(DiscoveryError::PayToListingLimit { pay_to, limit }) => {
+                    assert_eq!(pay_to.to_ascii_lowercase(), lower);
+                    assert_eq!(limit, 2);
+                }
+                other => panic!("the third listing paying it must be refused, got {other:?}"),
+            }
+            registry
+                .register(paying(
+                    "https://three.example/x",
+                    "0x1234567890123456789012345678901234567890",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(registry.count().await, 3);
+        })
+        .await;
+    }
+
+    /// Held listings count under their host whatever its spelling: one taken
+    /// before registration canonicalized its URL (a trailing dot) still counts
+    /// toward the limit of the host it names.
+    #[tokio::test]
+    async fn a_held_listing_counts_under_its_host_whatever_its_spelling() {
+        with_listing_limits("2", "0", || async {
+            let registry = DiscoveryRegistry::new();
+            for url in ["https://busy.example./a", "https://busy.example/b"] {
+                registry
+                    .hold_unchecked(create_test_resource(url, None))
+                    .await;
+            }
+            assert!(matches!(
+                registry
+                    .register(create_test_resource("https://busy.example/c", None))
+                    .await,
+                Err(DiscoveryError::HostListingLimit { limit: 2, .. })
+            ));
+            assert_eq!(registry.count().await, 2);
+        })
+        .await;
+    }
+
+    /// A host already past the limit keeps every listing, takes no new one
+    /// from a registration or a settlement, and its held listings still count
+    /// their settlements.
+    #[tokio::test]
+    async fn a_host_past_the_limit_keeps_what_it_holds() {
+        with_listing_limits("2", "0", || async {
+            let registry = DiscoveryRegistry::new();
+            for path in ["a", "b", "c"] {
+                registry
+                    .hold_unchecked(create_test_resource(
+                        &format!("https://busy.example/{path}"),
+                        None,
+                    ))
+                    .await;
+            }
+            assert!(matches!(
+                registry
+                    .register(create_test_resource("https://busy.example/d", None))
+                    .await,
+                Err(DiscoveryError::HostListingLimit { .. })
+            ));
+            let mut settled = create_test_resource("https://busy.example/e", None);
+            settled.source = DiscoverySource::Settlement;
+            assert!(
+                !registry.track_settlement(settled).await.unwrap(),
+                "not listed"
+            );
+            let mut held = create_test_resource("https://busy.example/a", None);
+            held.source = DiscoverySource::Settlement;
+            assert!(!registry.track_settlement(held).await.unwrap());
+            assert_eq!(
+                registry
+                    .get("https://busy.example/a")
+                    .await
+                    .unwrap()
+                    .settlement_count,
+                Some(1),
+                "a held listing still counts its settlement"
+            );
+            assert_eq!(registry.count().await, 3, "nothing held is removed");
+        })
+        .await;
+    }
+
     #[test]
     fn test_host_as_encoded_ipv4() {
         use std::net::Ipv4Addr;
@@ -7870,6 +8101,14 @@ mod tests {
     // Search, router filters and the per-host share
     // ------------------------------------------------------------------------
 
+    /// `listing` paying a recipient of its own, numbered `i`: one seller per
+    /// listing, so a test that registers hundreds is not held to the
+    /// per-recipient listing limit.
+    fn on_own_recipient(mut listing: DiscoveryResource, i: u64) -> DiscoveryResource {
+        listing.accepts[0].pay_to = MixedAddress::Evm(format!("0x{:040x}", i + 1).parse().unwrap());
+        listing
+    }
+
     fn described(url: &str, description: &str, last_updated: u64) -> DiscoveryResource {
         let mut r = create_test_resource(url, None);
         r.description = description.to_string();
@@ -8002,10 +8241,13 @@ mod tests {
 
         for i in 0..250u64 {
             registry
-                .register(described(
-                    &format!("https://pending{i}.example.com/p"),
-                    &format!("weather forecast {}", noise(60_000, i)),
-                    20,
+                .register(on_own_recipient(
+                    described(
+                        &format!("https://pending{i}.example.com/p"),
+                        &format!("weather forecast {}", noise(60_000, i)),
+                        20,
+                    ),
+                    i,
                 ))
                 .await
                 .unwrap();
@@ -8061,9 +8303,12 @@ mod tests {
         let registry = DiscoveryRegistry::new();
         for i in 0..1_500u64 {
             registry
-                .register(described(
-                    &format!("https://seller{i}.example.com/p"),
-                    &format!("weather forecast {}", noise(1_500, i)),
+                .register(on_own_recipient(
+                    described(
+                        &format!("https://seller{i}.example.com/p"),
+                        &format!("weather forecast {}", noise(1_500, i)),
+                        i,
+                    ),
                     i,
                 ))
                 .await

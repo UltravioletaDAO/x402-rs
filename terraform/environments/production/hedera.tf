@@ -91,8 +91,8 @@ locals {
   )
 }
 
-# Public numeric IDs for balance monitoring only. Signers still come from the
-# SSM copies of the Secrets Manager records above and verify ownership against Mirror.
+# Public numeric IDs for balance monitoring only. Signers come from their SSM
+# parameters (hedera_secrets above) and verify ownership against Mirror.
 variable "hedera_account_id_testnet" {
   type    = string
   default = ""

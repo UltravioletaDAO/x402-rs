@@ -15,12 +15,6 @@ data "aws_route53_zone" "main" {
 }
 
 # ============================================================================
-# Secrets Manager References
-# ============================================================================
-# All secret data sources are now defined in secrets.tf
-# This ensures consistency and makes it easy to add new networks
-
-# ============================================================================
 # VPC and Networking
 # ============================================================================
 
@@ -741,8 +735,8 @@ resource "aws_iam_role_policy_attachment" "ecs_task_execution" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
-# Policy for accessing secrets
-# Uses local.all_secret_arns from secrets.tf to ensure all secrets are accessible
+# What the execution role needs to put the task's secrets in its environment: the
+# SSM parameters under /facilitator/ that secrets.tf maps, and their key.
 resource "aws_iam_role_policy" "secrets_access" {
   name = "secrets-access"
   role = aws_iam_role.ecs_task_execution.id

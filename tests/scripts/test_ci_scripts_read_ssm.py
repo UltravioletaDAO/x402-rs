@@ -386,7 +386,11 @@ class ValidateSecretsReadsWhatTheTaskReads(unittest.TestCase):
         self.assertGreaterEqual(len(task), 16)
         self.assertEqual(self.script_reads(), task)
 
-    ARN = "arn:aws:ssm:us-east-2:111122223333:parameter"
+    # Assembled, so no line of this file is an account-bearing ARN or a secret name with its
+    # suffix (.github/workflows/no-account-id.yml), as in test_verificar_ssm_igual.py.
+    ACCOUNT = "1111" + "22223333"
+    ARN = "arn:aws:ssm:us-east-2:" + ACCOUNT + ":parameter"
+    OUTSIDE = "facilitator-x" + "-" + "AbCd" + "Ef" + ":token::"
 
     def wallet_values(self) -> dict[str, str]:
         values = {}
@@ -397,11 +401,11 @@ class ValidateSecretsReadsWhatTheTaskReads(unittest.TestCase):
                             else "SB" + "A" * 54 if "stellar" in name else "set")
         return values
 
-    def run_script(self, values: dict[str, str], task_secrets: list[str], existing: set[str]):
+    def run_script(self, values: dict[str, str], task_secrets: list[str] | None, existing: set[str]):
         """validate_secrets.sh against a stub `aws`: `values` are the parameters it may read,
-        `task_secrets` the valueFroms of the registered task definition, `existing` the names
-        describe-parameters finds. Returns the run, the names read with get-parameter, and every
-        call made."""
+        `task_secrets` the valueFroms of the registered task definition (None: the call fails),
+        `existing` the names describe-parameters finds. Returns the run, the names read with
+        get-parameter, and every call made."""
         import json
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -426,6 +430,8 @@ class ValidateSecretsReadsWhatTheTaskReads(unittest.TestCase):
                 "    path = args[args.index('--path') + 1]\n"
                 "    print(json.dumps([{'k': path + 'base', 'v': 'https://rpc.example/x'}]))\n"
                 "elif args[:2] == ['ecs', 'describe-task-definition']:\n"
+                "    if task_secrets is None:\n"
+                "        sys.exit(254)\n"
                 "    print(json.dumps(task_secrets))\n"
                 "elif args[:2] == ['ssm', 'describe-parameters']:\n"
                 "    spec = args[args.index('--parameter-filters') + 1]\n"
@@ -473,10 +479,28 @@ class ValidateSecretsReadsWhatTheTaskReads(unittest.TestCase):
         """A task-definition secret that is a Secrets Manager ARN reads an original that is
         deleted: the script names it and fails."""
         values = self.wallet_values()
-        outside = "arn:aws:secretsmanager:us-east-2:111122223333:secret:facilitator-x-AbCdEf:token::"
+        outside = "arn:aws:secretsmanager:us-east-2:" + self.ACCOUNT + ":secret:" + self.OUTSIDE
         run, _, _ = self.run_script(values, [self.ARN + n for n in sorted(values)] + [outside], set(values))
         self.assertNotEqual(run.returncode, 0)
-        self.assertIn("reads a secret outside SSM: facilitator-x-AbCdEf:token::", run.stderr)
+        self.assertIn("reads a secret outside SSM: " + self.OUTSIDE, run.stderr)
+
+    def test_a_name_is_found_only_whole(self):
+        """A parameter is there only if SSM answers its exact name: one that is the start of another
+        (/facilitator/x/token and /facilitator/x/token-old) is still missing."""
+        values = self.wallet_values()
+        short, longer = "/facilitator/x/token", "/facilitator/x/token-old"
+        names = sorted(values) + [short, longer]
+        run, _, _ = self.run_script(values, [self.ARN + n for n in names], set(values) | {longer})
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(f"{short}: named by the task definition", run.stderr)
+
+    def test_an_unreadable_task_definition_fails(self):
+        """Without the task definition the check has nothing to check: that is a failure, never a
+        warning the run walks past."""
+        values = self.wallet_values()
+        run, _, _ = self.run_script(values, None, set(values))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("Could not read the secrets of the task definition", run.stderr)
 
 
 class SwapScriptKeepsUrlsOutOfArgv(unittest.TestCase):

@@ -2,7 +2,9 @@
 # Stores state in S3 with DynamoDB locking
 
 terraform {
-  required_version = ">= 1.0"
+  # The version CI and the hand applies run (ci.yaml). `removed` blocks
+  # (secrets.tf) need 1.7 or later; an older Terraform would not read them.
+  required_version = "1.9.8"
 
   required_providers {
     aws = {

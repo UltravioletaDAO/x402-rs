@@ -193,19 +193,24 @@ run "every_secret_of_production_comes_from_its_ssm_copy" {
     error_message = "No SSM grant of the execution role may reach outside /facilitator/."
   }
 
-  # ...and the Secrets Manager grant stays, unchanged, until the task has run on the copies:
-  # reverting the mapping is the rollback, and it needs this grant. The 27 secrets of
-  # local.all_secret_arns with these variables (the live policy's count, 2026-10-22), counted
-  # rather than compared with the local: 1.9.8 panics when an assertion reads a local the
-  # targeted apply did not evaluate, and the mock makes the ARNs up anyway.
+  # ...and nothing of Secrets Manager: the task reads every secret from SSM, and the
+  # originals are deleted (decision 375). A grant left behind would read a secret
+  # recreated under the same name.
   assert {
-    condition = length([
-      for st in jsondecode(aws_iam_role_policy.secrets_access.policy).Statement : st
-      if try(st.Effect, "") == "Allow" &&
-      try(st.Action, null) == ["secretsmanager:GetSecretValue"] &&
-      try(length(distinct(st.Resource)), 0) == 27
-    ]) == 1
-    error_message = "The execution role keeps secretsmanager:GetSecretValue on the 27 secrets of local.all_secret_arns until the rollback is no longer needed."
+    condition = !anytrue([
+      for st in jsondecode(aws_iam_role_policy.secrets_access.policy).Statement :
+      anytrue([for a in flatten([try(st.Action, [])]) : startswith(lower(a), "secretsmanager:")])
+    ])
+    error_message = "The execution role is granted no Secrets Manager action."
+  }
+
+  # Nor does any secret of the task definition come from Secrets Manager.
+  assert {
+    condition = alltrue([
+      for c in jsondecode(aws_ecs_task_definition.facilitator.container_definitions) :
+      alltrue([for sec in try(c.secrets, []) : !strcontains(sec.valueFrom, ":secretsmanager:")])
+    ])
+    error_message = "Every secret of the task definition is an SSM parameter."
   }
 }
 

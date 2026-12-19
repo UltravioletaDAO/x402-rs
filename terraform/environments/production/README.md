@@ -50,7 +50,7 @@ terraform/environments/production/
 - **ECS Fargate:** 1 vCPU, 2GB RAM, auto-scaling 1-3 tasks
 - **NAT Gateway:** For private subnet internet access
 - **Route53:** DNS for facilitator.ultravioletadao.xyz
-- **Secrets Manager:** Wallet keys and premium RPC URLs
+- **SSM Parameter Store:** Wallet keys and premium RPC URLs (`/facilitator/...`, `secrets.tf`); no Terraform reads Secrets Manager since decision 375
 - **CloudWatch:** Logs and metrics
 
 **Cost:** ~$43-48/month

@@ -750,17 +750,10 @@ resource "aws_iam_role_policy" "secrets_access" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
-      # The task definition no longer reads Secrets Manager (decision 266,
-      # secrets.tf). Kept until the task has run on the SSM copies: reverting
-      # the mapping is the rollback and needs this grant. It goes, with the data
-      # sources, in a change of its own before the originals are deleted.
-      {
-        Effect = "Allow"
-        Action = [
-          "secretsmanager:GetSecretValue"
-        ]
-        Resource = local.all_secret_arns
-      },
+      # No Secrets Manager statement: the task definition reads every secret from
+      # SSM (decision 266), and the Secrets Manager originals are deleted
+      # (decision 375).
+      #
       # Every secret of the task definition: SSM SecureStrings under /facilitator/
       # (secrets.tf), BAZAAR_ADMIN_TOKEN among them.
       {

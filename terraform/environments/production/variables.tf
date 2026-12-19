@@ -101,8 +101,8 @@ variable "task_cpu" {
     `tokio worker threads` in /ecs/facilitator-production; `workers=1` means revert
     this default and task_memory (and production.auto.tfvars) to 1024/2048.
   EOT
-  type    = number
-  default = 512
+  type        = number
+  default     = 512
 }
 
 variable "task_memory" {
@@ -204,24 +204,6 @@ variable "hosted_zone_name" {
   default     = "ultravioletadao.xyz"
 }
 
-variable "evm_secret_name" {
-  description = "AWS Secrets Manager secret name for EVM private key"
-  type        = string
-  default     = "facilitator-evm-private-key"
-}
-
-variable "solana_secret_name" {
-  description = "AWS Secrets Manager secret name for Solana keypair"
-  type        = string
-  default     = "facilitator-solana-keypair"
-}
-
-variable "quicknode_secret_name" {
-  description = "AWS Secrets Manager secret name for QuickNode RPC (optional)"
-  type        = string
-  default     = "facilitator-quicknode-base-rpc"
-}
-
 variable "log_retention_days" {
   description = <<-EOT
     CloudWatch log retention in days for /ecs/facilitator-<environment>.
@@ -262,8 +244,8 @@ variable "enable_container_insights" {
     HealthyHostCount instead (alerts-imported.tf); tests/scripts/test_ci_cost_defaults.py
     fails if any alarm reads that namespace while this default is false.
   EOT
-  type    = bool
-  default = false
+  type        = bool
+  default     = false
 }
 
 variable "ecr_repository_name" {

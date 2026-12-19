@@ -70,12 +70,6 @@ resource "aws_iam_role_policy" "hedera_settlement_access" {
 
 # The keys already exist; account_id is injected only once the corresponding
 # network is enabled. A null field must never prevent unrelated chains booting.
-data "aws_secretsmanager_secret" "hedera_testnet" {
-  name = "facilitator-hedera-testnet-keypair"
-}
-data "aws_secretsmanager_secret" "hedera_mainnet" {
-  name = "facilitator-hedera-mainnet-keypair"
-}
 locals {
   hedera_environment = [
     { name = "HEDERA_ENABLED_TESTNET", value = tostring(var.hedera_enabled_testnet) },

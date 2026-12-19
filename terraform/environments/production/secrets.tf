@@ -1,76 +1,16 @@
 # ============================================================================
-# AWS Secrets Manager - Data Sources
+# The facilitator's secrets: SSM Parameter Store
 # ============================================================================
-# This file defines all secrets required by the facilitator.
-# When adding a new blockchain network, add its secret references here.
-
-# ----------------------------------------------------------------------------
-# Wallet Secrets (Private Keys)
-# ----------------------------------------------------------------------------
-
-# EVM Wallets (mainnet and testnet)
-data "aws_secretsmanager_secret" "evm_mainnet_private_key" {
-  name = "facilitator-evm-mainnet-private-key"
-}
-
-data "aws_secretsmanager_secret" "evm_testnet_private_key" {
-  name = "facilitator-evm-testnet-private-key"
-}
-
-# Legacy EVM wallet (for backward compatibility)
-data "aws_secretsmanager_secret" "evm_private_key_legacy" {
-  name = var.evm_secret_name
-}
-
-# Solana Wallets (mainnet and testnet)
-data "aws_secretsmanager_secret" "solana_mainnet_keypair" {
-  name = "facilitator-solana-mainnet-keypair"
-}
-
-data "aws_secretsmanager_secret" "solana_testnet_keypair" {
-  name = "facilitator-solana-testnet-keypair"
-}
-
-# Legacy Solana wallet (for backward compatibility)
-data "aws_secretsmanager_secret" "solana_keypair_legacy" {
-  name = var.solana_secret_name
-}
-
-# NEAR Wallets (mainnet and testnet)
-data "aws_secretsmanager_secret" "near_mainnet_keypair" {
-  name = "facilitator-near-mainnet-keypair"
-}
-
-data "aws_secretsmanager_secret" "near_testnet_keypair" {
-  name = "facilitator-near-testnet-keypair"
-}
-
-# Stellar Wallets (mainnet and testnet)
-data "aws_secretsmanager_secret" "stellar_mainnet_keypair" {
-  name = "facilitator-stellar-keypair-mainnet"
-}
-
-data "aws_secretsmanager_secret" "stellar_testnet_keypair" {
-  name = "facilitator-stellar-keypair-testnet"
-}
-
-# Sui Wallets (mainnet and testnet)
-data "aws_secretsmanager_secret" "sui_mainnet_keypair" {
-  name = "facilitator-sui-keypair-mainnet"
-}
-
-data "aws_secretsmanager_secret" "sui_testnet_keypair" {
-  name = "facilitator-sui-keypair-testnet"
-}
-
-# Algorand Wallets (mainnet and testnet)
-data "aws_secretsmanager_secret" "algorand_mainnet_mnemonic" {
-  name = "facilitator-algorand-mnemonic-mainnet"
-}
-
-data "aws_secretsmanager_secret" "algorand_testnet_mnemonic" {
-  name = "facilitator-algorand-mnemonic-testnet"
-}
+# The task definition reads every secret from an SSM SecureString under
+# /facilitator/ (owner's decision 266; the mappings at the end of this file).
+# Terraform names them by a composed ARN and never reads them: no value or
+# ciphertext reaches the state, and a plan does not need them to exist -- a
+# missing parameter stops the task from starting instead, which
+# validate_secrets.sh checks before a deploy.
+#
+# Nothing here reads Secrets Manager any more (decision 375): the secrets the
+# parameters were copied from are deleted after the deploy that ships this. The
+# comments below say what each credential is and why it is its own.
 
 # ----------------------------------------------------------------------------
 # Admin Credentials
@@ -87,9 +27,7 @@ data "aws_secretsmanager_secret" "algorand_testnet_mnemonic" {
 #
 # The facilitator fails CLOSED: with no ERC8004_ADMIN_TOKEN in the environment
 # the route answers 404 and is indistinguishable from one that does not exist.
-data "aws_secretsmanager_secret" "erc8004_admin_token" {
-  name = "facilitator-erc8004-admin-token"
-}
+# Read from /facilitator/erc8004-admin-token/token.
 
 # Bearer token for the Bazaar curation routes (src/handlers.rs,
 # discovery_admin_routes): DELETE /discovery/resources, POST
@@ -164,13 +102,9 @@ locals {
 # transfers, so it holds no funds and needs no gas — keeping it separate means a
 # leak forges receipts but moves no money, and rotating it costs nothing.
 #
-# Looked up only when enable_dx402 is true, so the bucket and table can be
-# provisioned before the secret exists. Create it with
-# scripts/dx402-bootstrap-secret.sh.
-data "aws_secretsmanager_secret" "dx402_signing_key" {
-  count = var.enable_dx402 ? 1 : 0
-  name  = "facilitator-dx402-signing-key"
-}
+# Mapped only when enable_dx402 is true, so the bucket and table can be
+# provisioned before the parameter exists. Read from
+# /facilitator/dx402-signing-key/private_key.
 
 # DX402 repair token.
 #
@@ -189,13 +123,8 @@ data "aws_secretsmanager_secret" "dx402_signing_key" {
 # never be reached, and the audit of the anchors written before the pointer was
 # reconciled cannot run at all.
 #
-# Create it the same way as the signing key, with any high-entropy value:
-#   aws secretsmanager create-secret --name facilitator-dx402-admin-token \
-#     --secret-string "{\"token\":\"$(openssl rand -hex 32)\"}" --region us-east-2
-data "aws_secretsmanager_secret" "dx402_admin_token" {
-  count = var.enable_dx402 ? 1 : 0
-  name  = "facilitator-dx402-admin-token"
-}
+# Read from /facilitator/dx402-admin-token/token: any high-entropy value, put
+# from a file like the bazaar token (above).
 
 # Pinata credentials for the ipfs storage backend.
 #
@@ -205,11 +134,8 @@ data "aws_secretsmanager_secret" "dx402_admin_token" {
 # and never in a task-definition environment variable, same rule as the RPC URLs.
 #
 # NOTE: the JWT carries an `exp`. When it expires the failure is SILENT: anchors
-# fall back to S3 and only the logs say so. Watch the expiry.
-data "aws_secretsmanager_secret" "dx402_pinata" {
-  count = var.enable_dx402 && var.dx402_storage_backend == "ipfs" ? 1 : 0
-  name  = "facilitator-dx402-pinata"
-}
+# fall back to S3 and only the logs say so. Watch the expiry. Read from
+# /facilitator/dx402-pinata/jwt.
 
 # ----------------------------------------------------------------------------
 # Stack identities (X-UVD-Stack-Key, src/rate_policy.rs)
@@ -236,48 +162,24 @@ data "aws_secretsmanager_secret" "dx402_pinata" {
 # halves with scripts/stack_key.py; the full procedure is
 # docs/handoffs/X4-STACK-429.md section 6, written for the Secrets Manager
 # secret, which the task no longer reads.
-data "aws_secretsmanager_secret" "stack_key_digest_execution_market" {
-  name = "facilitator-stack-key-digest-execution-market"
-}
 
-data "aws_secretsmanager_secret" "stack_key_digest_karmakadabra" {
-  name = "facilitator-stack-key-digest-karmakadabra"
-}
-
-data "aws_secretsmanager_secret" "stack_key_digest_describe_net" {
-  name = "facilitator-stack-key-digest-describe-net"
-}
-
-data "aws_secretsmanager_secret" "stack_key_digest_meshrelay" {
-  name = "facilitator-stack-key-digest-meshrelay"
-}
-
-# Emporium reads the bazaar with its own key (decision 144). Declared WITHOUT a
-# value. The task definition reads the digest from the SSM parameter
-# /facilitator/stack-key-digest-emporium/sha256, not from this secret (decision
-# 266, mappings below), and that parameter does not exist yet: put the bare
-# "<64 hex>" there first (scripts/stack_key.py generate --service emporium;
-# SecureString, --key-id alias/facilitator-bazaar-admin-token), then set
-# var.stack_key_emporium_loaded = true. Loading only this secret leaves every
-# new task unable to start.
+# Emporium reads the bazaar with its own key (decision 144). The task reads the
+# digest from /facilitator/stack-key-digest-emporium/sha256 once
+# var.stack_key_emporium_loaded is true (mappings below): put the bare "<64 hex>"
+# there first (scripts/stack_key.py generate --service emporium; SecureString,
+# --key-id alias/facilitator-bazaar-admin-token), then set the variable.
 #
-# Nothing a deploy applies references this resource. A reference -- even in the
-# branch of a conditional that is not taken -- would put its creation inside the
-# image deploy's -target closure, and the CI user cannot create secrets. The
-# execution role's Secrets Manager grant reaches it through the data source
-# below, by name, once the variable is set.
-resource "aws_secretsmanager_secret" "stack_key_digest_emporium" {
-  name        = "facilitator-stack-key-digest-emporium"
-  description = "SHA-256 of Emporium's X-UVD-Stack-Key (field sha256). Loaded by hand."
+# Its Secrets Manager secret, facilitator-stack-key-digest-emporium, was the one
+# this configuration created. Terraform forgets it without destroying it
+# (decision 375): the secret stays in AWS until it is deleted with the others,
+# by hand. The image deploy's -target never reaches a `removed` block, so the
+# forget is applied by hand before the merge, with the plan in view.
+removed {
+  from = aws_secretsmanager_secret.stack_key_digest_emporium
 
-  tags = {
-    Name = "facilitator-stack-key-digest-emporium"
+  lifecycle {
+    destroy = false
   }
-}
-
-data "aws_secretsmanager_secret" "stack_key_digest_emporium" {
-  count = var.stack_key_emporium_loaded ? 1 : 0
-  name  = "facilitator-stack-key-digest-emporium"
 }
 
 # ----------------------------------------------------------------------------
@@ -293,80 +195,6 @@ data "aws_secretsmanager_secret" "stack_key_digest_emporium" {
 # itself, at runtime and again every refresh -- not through the task
 # definition -- so a new address needs no deploy, and a secret that does not
 # exist yet is an empty list, not a task that fails to start.
-
-# ----------------------------------------------------------------------------
-# RPC URL Secrets (Premium Endpoints)
-# ----------------------------------------------------------------------------
-
-# Mainnet RPC URLs (QuickNode, Alchemy, etc.)
-data "aws_secretsmanager_secret" "rpc_mainnet" {
-  name = "facilitator-rpc-mainnet"
-}
-
-# Testnet RPC URLs
-data "aws_secretsmanager_secret" "rpc_testnet" {
-  name = "facilitator-rpc-testnet"
-}
-
-# ============================================================================
-# Secret ARN Outputs (for IAM policy and task definition)
-# ============================================================================
-
-locals {
-  # All wallet secret ARNs that need IAM permissions
-  wallet_secret_arns = [
-    data.aws_secretsmanager_secret.hedera_testnet.arn,
-    data.aws_secretsmanager_secret.hedera_mainnet.arn,
-    data.aws_secretsmanager_secret.evm_mainnet_private_key.arn,
-    data.aws_secretsmanager_secret.evm_testnet_private_key.arn,
-    data.aws_secretsmanager_secret.evm_private_key_legacy.arn,
-    data.aws_secretsmanager_secret.solana_mainnet_keypair.arn,
-    data.aws_secretsmanager_secret.solana_testnet_keypair.arn,
-    data.aws_secretsmanager_secret.solana_keypair_legacy.arn,
-    data.aws_secretsmanager_secret.near_mainnet_keypair.arn,
-    data.aws_secretsmanager_secret.near_testnet_keypair.arn,
-    data.aws_secretsmanager_secret.stellar_mainnet_keypair.arn,
-    data.aws_secretsmanager_secret.stellar_testnet_keypair.arn,
-    data.aws_secretsmanager_secret.sui_mainnet_keypair.arn,
-    data.aws_secretsmanager_secret.sui_testnet_keypair.arn,
-    data.aws_secretsmanager_secret.algorand_mainnet_mnemonic.arn,
-    data.aws_secretsmanager_secret.algorand_testnet_mnemonic.arn,
-  ]
-
-  # Admin credential ARNs that need IAM permissions
-  admin_secret_arns = concat(
-    [data.aws_secretsmanager_secret.facilitator_receipt_key.arn],
-    [data.aws_secretsmanager_secret.erc8004_admin_token.arn],
-    var.enable_dx402 ? [data.aws_secretsmanager_secret.dx402_signing_key[0].arn] : [],
-    var.enable_dx402 ? [data.aws_secretsmanager_secret.dx402_admin_token[0].arn] : [],
-    var.enable_dx402 && var.dx402_storage_backend == "ipfs" ? [data.aws_secretsmanager_secret.dx402_pinata[0].arn] : []
-  )
-
-  # All RPC secret ARNs that need IAM permissions
-  rpc_secret_arns = [
-    data.aws_secretsmanager_secret.rpc_mainnet.arn,
-    data.aws_secretsmanager_secret.rpc_testnet.arn,
-  ]
-
-  # Stack key digests. Only the facilitator's half: the clients' key secrets
-  # stay out of this list, so this role can never read a key.
-  stack_key_digest_arns = concat([
-    data.aws_secretsmanager_secret.stack_key_digest_execution_market.arn,
-    data.aws_secretsmanager_secret.stack_key_digest_karmakadabra.arn,
-    data.aws_secretsmanager_secret.stack_key_digest_describe_net.arn,
-    data.aws_secretsmanager_secret.stack_key_digest_meshrelay.arn,
-    ], var.stack_key_emporium_loaded ? [
-    data.aws_secretsmanager_secret.stack_key_digest_emporium[0].arn,
-  ] : [])
-
-  # Combined list for IAM policy
-  all_secret_arns = concat(
-    local.wallet_secret_arns,
-    local.rpc_secret_arns,
-    local.admin_secret_arns,
-    local.stack_key_digest_arns
-  )
-}
 
 # ============================================================================
 # ECS Task Definition Secret Mappings
@@ -394,12 +222,6 @@ locals {
 # The ARN is composed, never read: a data or resource "aws_ssm_parameter" would
 # put the value or its ciphertext in the state, and the plan does not need the
 # parameter to exist. A missing one stops the task from starting instead.
-#
-# The Secrets Manager data sources above, and the execution role's
-# secretsmanager:GetSecretValue on them (local.all_secret_arns), stay until the
-# task has run on these parameters: reverting this mapping is the rollback, and
-# it needs that grant. They go together, in a change of their own, before the
-# originals are deleted.
 
 locals {
   facilitator_parameter_arn_prefix = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/facilitator"

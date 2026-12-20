@@ -3188,6 +3188,13 @@ the URL (`https://user:pass@host`); a host that is, or whose name spells, a priv
 link-local / cloud metadata address, IPv4 or IPv6 (`[::1]`, `10.11.12.13.nip.io`); a host
 under a DNS-rebinding service; or an empty `accepts` array on a non-`facilitator` type.
 
+**Hosts not listed (400, `listing_host_tunnel` / `listing_host_wildcard_dns`):** a host under a
+tunnelling service (`*.trycloudflare.com`, `*.ngrok-free.app`, `*.serveousercontent.com`, ...) or
+a wildcard-DNS service (`*.sslip.io`, `*.nip.io`, ...), the lists `POST /register` applies to an
+ERC-8004 `agentUri`. A new URL and a re-registration alike; the body names the `host`. List the
+service on a domain you hold. A settlement asking to be discoverable lists nothing these rules
+refuse, and the settlement itself is unaffected.
+
 **Catalog full (409, `catalog_full`):** the catalog holds `GET /discovery/config`
 `catalog.maxRegistered` listings and takes no new URL until it holds fewer. A URL already in it is
 still re-registered as below.
@@ -3284,7 +3291,7 @@ does that.
                 "url": "https://api.example.com/paid"
             })
         ),
-        (status = 400, description = "Validation failure (bad scheme, URL userinfo, a host that is or spells a private/metadata address, a DNS-rebinding host, empty accepts)", body = Object),
+        (status = 400, description = "Validation failure (bad scheme, URL userinfo, a host that is or spells a private/metadata address, a DNS-rebinding host, empty accepts), or a host under a tunnelling or wildcard-DNS service (listing_host_tunnel, listing_host_wildcard_dns)", body = Object),
         (status = 409, description = "Already registered, and this re-registration does not match the URL's live 402, leaves out an offer it still makes, would change who is paid, or is of a listing the prober holds or copied from a feed (errorCode); or a new URL while the catalog holds catalog.maxRegistered listings (catalog_full, GET /discovery/config)", body = Object),
         (status = 422, description = "Already registered, and the URL did not answer with a readable 402 (reregistration_no_live_402), or its header and body quote the same offer at different amounts (reregistration_live_402_conflict)", body = Object),
         (status = 429, description = "Rate limited (roughly 5 requests per minute per IP), or the URL was re-registered inside its cooldown (reregistration_too_soon)", body = Object)

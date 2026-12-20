@@ -94,7 +94,10 @@ class ChainMetricsTest(unittest.TestCase):
             configs = balances.get_network_configs()
         data = publish({name: "1.0" for name in configs})
         self.assertEqual(chains_of(data, "ChainRpcHealthy"), set(balances.MONITORED_CHAINS))
-        self.assertEqual(len(data), 2 * len(balances.MONITORED_CHAINS))
+        # Two per monitored chain, and the one count of premium RPCs not loaded from SSM.
+        per_chain = [d for d in data if d["MetricName"] != "PrivateRpcsMissing"]
+        self.assertEqual(len(per_chain), 2 * len(balances.MONITORED_CHAINS))
+        self.assertEqual([d["MetricName"] for d in data].count("PrivateRpcsMissing"), 1)
 
     def test_the_landing_readout_is_not_filtered(self):
         readout = {"base-mainnet": "0.5", "bsc-mainnet": "1.0", "base-testnet": None}

@@ -3,7 +3,7 @@ Lambda function to fetch wallet balances for all networks.
 Uses concurrent requests and caches results for 60 seconds.
 
 This Lambda is called via API Gateway and returns balances in JSON format.
-Private RPC URLs (with API keys) are stored in AWS Secrets Manager.
+Private RPC URLs (with API keys) are SSM parameters, /facilitator/rpc-mainnet/<network>.
 Falls back to public RPCs if private ones fail.
 """
 
@@ -17,56 +17,60 @@ import urllib.error
 from urllib.parse import urlsplit
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 # Cache for balances (TTL: 60 seconds)
 _cache: dict[str, Any] = {}
 _cache_timestamp: float = 0
 CACHE_TTL_SECONDS = 60
 
-# Cache for secrets (loaded once per Lambda cold start)
-_secrets_cache: dict[str, str] = {}
+# The premium RPCs: the per-network SSM parameters the facilitator task reads too
+# (/facilitator/rpc-mainnet/<network>, decision 266), all read in one GetParametersByPath.
+MAINNET_RPC_PATH = "/facilitator/rpc-mainnet/"
 
-# Mainnet secret name
-MAINNET_SECRET_NAME = "facilitator-rpc-mainnet"
+# Loaded once per Lambda container; a failed read is not kept, the next call asks again.
+_private_rpcs: dict[str, str] | None = None
 
 
-def get_secret(secret_name: str, key: str | None = None) -> str | None:
+def load_private_rpcs() -> dict[str, str]:
+    """Every /facilitator/rpc-mainnet/<network> parameter, decrypted, by network.
+
+    A read that fails returns nothing, uncached: each network then falls back to its public
+    RPC, or is not measured when it has none. Only the error code is printed -- never a value.
     """
-    Retrieve a secret from AWS Secrets Manager.
-    Results are cached for the lifetime of the Lambda container.
-    """
-    cache_key = f"{secret_name}:{key}" if key else secret_name
-
-    if cache_key in _secrets_cache:
-        return _secrets_cache[cache_key]
-
+    global _private_rpcs
+    if _private_rpcs is not None:
+        return _private_rpcs
+    found: dict[str, str] = {}
     try:
-        client = boto3.client("secretsmanager")
-        response = client.get_secret_value(SecretId=secret_name)
-        secret_string = response.get("SecretString", "")
-
-        if key:
-            # Parse JSON and extract specific key
-            secret_data = json.loads(secret_string)
-            value = secret_data.get(key)
-        else:
-            value = secret_string
-
-        if value:
-            _secrets_cache[cache_key] = value
-        return value
+        pages = boto3.client("ssm").get_paginator("get_parameters_by_path").paginate(
+            Path=MAINNET_RPC_PATH, Recursive=False, WithDecryption=True
+        )
+        for page in pages:
+            for parameter in page.get("Parameters", []):
+                found[parameter["Name"][len(MAINNET_RPC_PATH):]] = parameter["Value"]
     except ClientError as e:
-        print(f"Error retrieving secret {secret_name}: {e}")
-        return None
-    except json.JSONDecodeError as e:
-        print(f"Error parsing secret JSON {secret_name}: {e}")
-        return None
+        print(f"Error reading {MAINNET_RPC_PATH}: {e.response.get('Error', {}).get('Code', 'unknown')}")
+        return {}
+    except BotoCoreError as e:
+        print(f"Error reading {MAINNET_RPC_PATH}: {type(e).__name__}")
+        return {}
+    _private_rpcs = found
+    return found
 
 
 def get_private_rpc(network_key: str) -> str | None:
-    """Get private RPC URL from Secrets Manager."""
-    return get_secret(MAINNET_SECRET_NAME, network_key)
+    """The premium RPC URL of a network, from SSM; None when it has none."""
+    return load_private_rpcs().get(network_key)
+
+
+# The mainnets this Lambda reads a premium RPC for. Each one it cannot load from SSM is
+# counted in the PrivateRpcsMissing metric (alerts.tf, balances_private_rpcs_missing): a
+# refused or failed read leaves them all on public RPCs, and robinhood unmeasured.
+PRIVATE_RPC_NETWORKS = (
+    "base", "avalanche", "polygon", "optimism", "celo", "hyperevm", "ethereum",
+    "arbitrum", "unichain", "robinhood", "solana", "near",
+)
 
 
 def rpc_host(rpc_url: str) -> str:
@@ -169,16 +173,14 @@ PUBLIC_RPCS = {
 def get_network_configs() -> dict[str, dict]:
     """
     Build network configurations.
-    Private RPC URLs (with API keys) are loaded from Secrets Manager first,
+    Private RPC URLs (with API keys) are loaded from SSM first,
     with fallback to environment variables and then public RPCs. A key with no
     entry in PUBLIC_RPCS (robinhood) has no public fallback: without its private
     RPC the network is not measured (a null balance).
     """
-    # Load private RPCs from Secrets Manager for mainnets
+    # Load private RPCs from SSM for mainnets
     private_rpcs = {}
-    for network_key in ["base", "avalanche", "polygon", "optimism", "celo",
-                        "hyperevm", "ethereum", "arbitrum", "unichain", "robinhood",
-                        "solana", "near"]:
+    for network_key in PRIVATE_RPC_NETWORKS:
         private_rpc = get_private_rpc(network_key)
         if private_rpc:
             private_rpcs[network_key] = private_rpc
@@ -435,8 +437,8 @@ def get_network_configs() -> dict[str, dict]:
             "address": MAINNET_ADDRESS,
             "type": "evm"
         },
-        # Robinhood Chain (Arbitrum Orbit L2). Mainnet reads only the `robinhood` key
-        # of facilitator-rpc-mainnet (QuickNode) or RPC_URL_ROBINHOOD, never the
+        # Robinhood Chain (Arbitrum Orbit L2). Mainnet reads only its private RPC,
+        # /facilitator/rpc-mainnet/robinhood (QuickNode), or RPC_URL_ROBINHOOD, never the
         # public endpoint (owner's rule): without them, or with the private one down,
         # its balance is null -- not measured. We have no private testnet one.
         "robinhood-mainnet": {
@@ -943,6 +945,16 @@ def publish_chain_metrics(balances: dict[str, str | None]) -> None:
                     # Readable but not a number: report it as reachable and skip
                     # the balance rather than guessing a value an alarm would act on.
                     print(f"[WARN] non-numeric balance for {network}: {balance!r}")
+
+        # How many premium RPCs this invocation could not load from SSM: 0 when the read
+        # worked. What get_network_configs loaded, from the cache: no second read here (a
+        # failed read is not cached, so it counts as all of them missing).
+        loaded = _private_rpcs or {}
+        data.append({
+            "MetricName": "PrivateRpcsMissing",
+            "Value": float(sum(1 for n in PRIVATE_RPC_NETWORKS if n not in loaded)),
+            "Unit": "Count",
+        })
 
         # PutMetricData caps at 1000 metrics per call; we send ~32. Chunk anyway so
         # adding chains never silently truncates the tail.

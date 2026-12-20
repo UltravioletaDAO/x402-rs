@@ -94,26 +94,20 @@ page or the balances Lambda pointed at the dead endpoint:
 
 | # | Location | Applies at |
 |---|---|---|
-| 1 | SSM Parameter Store `/facilitator/rpc-mainnet/<key>` -- what the task reads (decision 266) | next ECS task start |
-| 1b | AWS Secrets Manager `facilitator-rpc-mainnet`, key = lowercase network -- the balances Lambda, while the originals exist | next Lambda cold start |
+| 1 | SSM Parameter Store `/facilitator/rpc-mainnet/<key>` -- what the task and the balances Lambda read (decision 266) | next ECS task start / Lambda cold start |
 | 2 | `terraform/environments/production/lambda-balances.tf` | `terraform apply` |
 | 3 | `lambda/balances/handler.py` (`PUBLIC_RPCS`) | Lambda redeploy |
 | 4 | `static/index.html` (frontend balance fallback map) | facilitator rebuild |
 | 5 | `.env.example` | docs only |
 
-Testnet RPCs live in `facilitator-rpc-testnet`.
+Testnet RPCs live in `/facilitator/rpc-testnet/<key>`.
 
-`scripts/swap_secret_rpc.py` does rows 1 and 1b. A URL that carries a key goes
-on stdin, from a file only you can read (`swap_secret_rpc.py --key celo <
-/dev/shm/rpc-url`); `--url` is for public ones. It writes the SSM parameter of
-row 1 through a file in `/dev/shm` (never the URL in argv) and reads it back.
-While the `facilitator-rpc-mainnet` secret still exists it also updates that
-key there, read-modify-write: `update-secret --secret-string` replaces the
-entire JSON document, so the other ~12 RPC URLs are checked to survive. Once
-the secret is gone that step says so and is skipped. It prints hosts only,
-never a whole URL. Rollback: the parameter's previous version
-(`aws ssm get-parameter-history`), and the secret's `AWSPREVIOUS` stage while
-it exists.
+`scripts/swap_secret_rpc.py` does row 1, which the balances Lambda reads too.
+A URL that carries a key goes on stdin, from a file only you can read
+(`swap_secret_rpc.py --key celo < /dev/shm/rpc-url`); `--url` is for public
+ones. It writes the SSM parameter through a file in `/dev/shm` (never the URL
+in argv) and reads it back. It prints hosts only, never a whole URL. Rollback:
+the parameter's previous version (`aws ssm get-parameter-history`).
 
 Then verify after deploy:
 

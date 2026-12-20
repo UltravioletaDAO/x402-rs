@@ -1,6 +1,6 @@
 # Changelog
 
-## [2.63.1] - 2026-12-19
+## [2.64.1] - 2026-12-21
 
 ### IP allowlist
 
@@ -8,7 +8,8 @@
   parameter `UVD_IP_ALLOWLIST_PARAMETER` names (`/uvd/allowlist/home` in
   production, the stack's one list) instead of the Secrets Manager secret, with
   the same rules: a parameter that does not exist is an empty list, a read that
-  fails keeps the last list for three reads, and no address ever reaches a log.
+  fails keeps the last list until the third failed read in a row empties it,
+  and no address ever reaches a log.
   `UVD_IP_ALLOWLIST_SECRET` is gone.
   - The task role's `IpAllowlistRead` policy and a statement of its permissions
     boundary grant `ssm:GetParameter` on that parameter alone. Its key is
@@ -18,6 +19,39 @@
     facilitator calls Secrets Manager any more.
   - A test answers the read from a local stub of SSM: the value, a parameter
     that does not exist (`None`), and an access denial (a failing read).
+
+## [2.64.0] - 2026-12-18
+
+### Bazaar
+
+- **Registration and discoverable settlements take no new listing on a host
+  under a tunnelling or a wildcard-DNS service.**
+  `POST /discovery/register` answers `400` with `errorCode`
+  `listing_host_tunnel` (`*.trycloudflare.com`, `*.ngrok-free.app`,
+  `*.serveousercontent.com`, ...) or `listing_host_wildcard_dns`
+  (`*.sslip.io`, `*.nip.io`, ...) and the `host`. The domain lists are the
+  ones `POST /register` applies to an ERC-8004 `agentUri`
+  (`config/erc8004_agent_uri_rules.json`), read through
+  `discovery_security::refuse_listing_host`.
+  - **Neither is a domain a seller holds:** every name under them is free, so
+    one registrant can list any number of them, and a listing under one says
+    nothing about who answers it tomorrow.
+  - **New URL or re-registration alike:** a re-registration of a held URL on
+    such a host is refused the same way. A listing already held stays, and its
+    probes go out as before.
+  - **A discoverable settlement is one more way in.** Its new listing now
+    passes what registration checks; until now it skipped every check of the
+    URL. The settlement itself is unaffected; only the listing is not made. An
+    existing listing still counts the settlement.
+  - **Unchanged:** a host that spells a public address on any other domain,
+    and a public IP literal. Listings imported from feeds (aggregator,
+    crawler) are not judged by this rule.
+  - **`srv.us` joins the tunnelling services of the rules,** with a case in
+    `tests/fixtures/erc8004_agent_uri_cases.json`. It is an SSH tunnel
+    service, and the catalog held 141 listings under it. An ERC-8004
+    `agentUri` on it is refused too (`agent_uri_tunnel`).
+  - **Documented** in the OpenAPI description of the route, `/llms-full.txt`
+    and `/skill.md`.
 
 ## [2.63.0] - 2026-12-17
 

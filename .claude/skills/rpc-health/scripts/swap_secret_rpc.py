@@ -6,15 +6,11 @@ The facilitator task reads each RPC from its own SSM parameter,
 being emptied. This writes that parameter, from a file in /dev/shm only this user can read
 (never the URL in argv), and reads it back.
 
-Until the balances Lambda reads SSM too, it still reads the facilitator-rpc-mainnet bundle in
-Secrets Manager: while that secret exists, the same key is updated there, read-modify-write.
-`update-secret --secret-string` REPLACES the whole JSON document, and the bundle holds ~13
-URLs, several with API keys in them, so the other keys are checked to survive. When the secret
-no longer exists, that step says so and is skipped.
+The balances Lambda reads the same per-network parameters (lambda/balances/handler.py), so
+this one write reaches both.
 
 No URL is printed whole: only its host, since a premium URL carries its key in the path.
-Rollback: the parameter's previous version (`aws ssm get-parameter-history`), and the secret's
-AWSPREVIOUS stage while it exists.
+Rollback: the parameter's previous version (`aws ssm get-parameter-history`).
 
 Usage (a URL that carries a key comes on stdin, from a file only you can read, so it is not
 in this process's argv either):
@@ -23,7 +19,6 @@ in this process's argv either):
     swap_secret_rpc.py --key celo --secret facilitator-rpc-testnet < /dev/shm/rpc-url
 """
 import argparse
-import json
 import os
 import subprocess
 import sys
@@ -76,36 +71,6 @@ def write_parameter(name, value, region):
                    "--key-id", KMS_KEY, "--overwrite", "--value", "{file}", "--region", region)
 
 
-def update_bundle(secret, key, url, region):
-    """The Secrets Manager bundle the balances Lambda still reads, while it exists."""
-    got = aws("secretsmanager", "get-secret-value", "--secret-id", secret, "--region", region,
-              "--query", "SecretString", "--output", "text", check=False)
-    if got.returncode != 0:
-        if "ResourceNotFoundException" in got.stderr or "marked for deletion" in got.stderr:
-            print(f"{secret}: not in Secrets Manager any more; nothing to keep in step")
-            return 0
-        print(f"{secret}: could not be read ({got.stderr.strip()[:200]})", file=sys.stderr)
-        return 2
-    current = json.loads(got.stdout)
-    if current.get(key) == url:
-        print(f"{secret}: {key} already set there")
-        return 0
-    keys_before = sorted(current)
-    updated = dict(current)
-    updated[key] = url
-    # The whole bundle, other keyed URLs included: through a file, never in argv.
-    through_a_file(json.dumps(updated), "secretsmanager", "update-secret", "--secret-id", secret,
-                   "--region", region, "--secret-string", "{file}")
-    after = json.loads(aws("secretsmanager", "get-secret-value", "--secret-id", secret,
-                           "--region", region, "--query", "SecretString", "--output", "text").stdout)
-    if set(keys_before) - set(after):
-        print(f"{secret}: KEYS LOST -- restore from AWSPREVIOUS immediately", file=sys.stderr)
-        return 2
-    untouched = after.get(key) == url and all(after[k] == current[k] for k in keys_before if k != key)
-    print(f"{secret}: {key} -> {host(url)}; other {len(keys_before) - (key in current)} keys untouched: {untouched}")
-    return 0 if untouched else 2
-
-
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--key", required=True, help="lowercase network key, e.g. celo")
@@ -133,7 +98,7 @@ def main():
         print(f"{name}: now host {host(args.url)}. It takes effect on the next ECS task start.")
     else:
         print(f"{name}: already set to the requested URL")
-    return update_bundle(args.secret, args.key, args.url, args.region)
+    return 0
 
 
 if __name__ == "__main__":

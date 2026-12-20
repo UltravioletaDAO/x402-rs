@@ -3,6 +3,8 @@
     "What POST /register accepts as an agentUri before the facilitator pays to write it on-chain.",
     "Compiled into the binary (src/erc8004/agent_uri.rs) and read by scripts/erc8004_custodied_identities.py,",
     "so the guard and the audit of the identities the facilitator already holds apply the same lists.",
+    "The Bazaar refuses to list a host under tunnelDomains or wildcardDnsDomains (POST /discovery/register,",
+    "and a discoverable settlement's new listing): src/discovery_security.rs, refuse_listing_host.",
     "Both are tested against tests/fixtures/erc8004_agent_uri_cases.json.",
     "Suffix match: a host matches an entry when it IS the entry or ends with '.' + entry.",
     "wildcardDnsDomains resolve a name that embeds an IP to that IP. The embedded-IP rule in the code",
@@ -54,6 +56,7 @@
     "sharedwithexpose.com",
     "ts.net",
     "app.github.dev",
-    "cfargotunnel.com"
+    "cfargotunnel.com",
+    "srv.us"
   ]
 }

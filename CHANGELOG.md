@@ -1,5 +1,28 @@
 # Changelog
 
+## [2.65.0] - unreleased (draft, not to merge until the owner decides)
+
+### Bazaar
+
+- **One host, or one recipient, takes a bounded share of the catalog.**
+  `POST /discovery/register` and a discoverable settlement take no NEW URL on
+  a host that already holds `DISCOVERY_MAX_REGISTERED_PER_HOST` listings, or
+  paying a recipient already paid by `DISCOVERY_MAX_REGISTERED_PER_PAYTO`
+  listings (both 200 by default; `0` disables).
+  - **Response:** registration answers `409` with `errorCode`
+    `host_listing_limit` or `payto_listing_limit`, the `host` or `payTo`, and
+    the `limit`. A settlement settles; only the listing is not made.
+  - **Counted over everything held,** whatever its source or state, as the
+    catalog limit is. Hosts are counted by the key the catalog's per-host share
+    uses (lowercased, without a trailing dot, ports ignored). Recipients compare
+    as parsed addresses, so one EVM address in two spellings is one recipient.
+  - **Nothing held is removed:** a host or a recipient already past its limit
+    keeps every listing, still counts their settlements, and adds none until
+    it holds fewer. A URL already held is still re-registered.
+  - **Published** in `GET /discovery/config` (`catalog.maxRegisteredPerHost`,
+    `catalog.maxRegisteredPerPayTo`), and documented in the OpenAPI
+    description of the route, `/llms-full.txt` and `/skill.md`.
+
 ## [2.64.0] - 2026-12-18
 
 ### Bazaar

@@ -126,6 +126,40 @@ pub fn max_registered() -> usize {
 /// [`max_registered`] when nothing sets it.
 pub const DEFAULT_MAX_REGISTERED: u64 = 10_000;
 
+/// Listings one host may hold before `POST /discovery/register`, or a
+/// discoverable settlement, takes no NEW URL on it (`409`,
+/// `host_listing_limit`); a URL already held is still re-registered. `0`
+/// disables. Nothing held is ever removed for it: a host already past it keeps
+/// every listing and adds none until it holds fewer.
+///
+/// [`max_registered`] bounds the catalog; this bounds what one host takes of
+/// it. Counted over everything held, whatever its source or state, with the
+/// host lowercased and without a trailing dot, its port ignored.
+pub fn max_registered_per_host() -> usize {
+    num(
+        "DISCOVERY_MAX_REGISTERED_PER_HOST",
+        DEFAULT_MAX_REGISTERED_PER_HOST,
+    ) as usize
+}
+
+/// [`max_registered_per_host`] when nothing sets it.
+pub const DEFAULT_MAX_REGISTERED_PER_HOST: u64 = 200;
+
+/// Listings that may pay one recipient before a NEW URL paying it is taken no
+/// more (`409`, `payto_listing_limit`); otherwise as
+/// [`max_registered_per_host`]. A listing counts once for each recipient its
+/// offers name; recipients compare as parsed addresses, so one EVM address in
+/// two spellings is one recipient.
+pub fn max_registered_per_pay_to() -> usize {
+    num(
+        "DISCOVERY_MAX_REGISTERED_PER_PAYTO",
+        DEFAULT_MAX_REGISTERED_PER_PAYTO,
+    ) as usize
+}
+
+/// [`max_registered_per_pay_to`] when nothing sets it.
+pub const DEFAULT_MAX_REGISTERED_PER_PAYTO: u64 = 200;
+
 /// The message the catalog-limit alarm counts
 /// (`terraform/environments/production/alerts-bazaar-catalog.tf`). Written by
 /// every registration that leaves the catalog at or past 80 percent of
@@ -412,6 +446,8 @@ pub fn effective() -> serde_json::Value {
         "catalog": {
             "maxResources": max_resources(),
             "maxRegistered": max_registered(),
+            "maxRegisteredPerHost": max_registered_per_host(),
+            "maxRegisteredPerPayTo": max_registered_per_pay_to(),
             "maxItemsPerSource": max_items_per_source(),
             "maxHostSharePercent": max_host_share_percent(),
             "maxPerHost": max_per_host(max_resources()),
@@ -485,6 +521,35 @@ mod tests {
                 v.get(group).is_some(),
                 "{group} missing from /discovery/config"
             );
+        }
+    }
+
+    /// The per-host and per-recipient listing limits: their defaults, an
+    /// override, `0` as "no limit", and both in the published view.
+    #[test]
+    fn the_listing_limits_read_their_variables() {
+        for (var, read, default, key) in [
+            (
+                "DISCOVERY_MAX_REGISTERED_PER_HOST",
+                max_registered_per_host as fn() -> usize,
+                DEFAULT_MAX_REGISTERED_PER_HOST,
+                "maxRegisteredPerHost",
+            ),
+            (
+                "DISCOVERY_MAX_REGISTERED_PER_PAYTO",
+                max_registered_per_pay_to as fn() -> usize,
+                DEFAULT_MAX_REGISTERED_PER_PAYTO,
+                "maxRegisteredPerPayTo",
+            ),
+        ] {
+            std::env::remove_var(var);
+            assert_eq!(read(), default as usize, "{var}");
+            assert_eq!(effective()["catalog"][key], default, "{key}");
+            std::env::set_var(var, "7");
+            assert_eq!(read(), 7, "{var}");
+            std::env::set_var(var, "0");
+            assert_eq!(read(), 0, "{var}: 0 is no limit");
+            std::env::remove_var(var);
         }
     }
 

@@ -967,6 +967,7 @@ jobs:
             -target=aws_sns_topic_subscription.alerts_backup_sqs \
             -target=aws_cloudwatch_metric_alarm.chain_rpc_unreachable \
             -target=aws_cloudwatch_metric_alarm.chain_balance_low \
+            -target=aws_cloudwatch_metric_alarm.balances_private_rpcs_missing \
             -target=aws_cloudwatch_event_rule.balances_schedule \
             -target=aws_cloudwatch_event_target.balances_schedule \
             -target=aws_lambda_permission.balances_schedule \

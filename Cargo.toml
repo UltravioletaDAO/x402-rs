@@ -139,9 +139,10 @@ subtle = { version = "2.6" }          # constant-time small-order check (RFC 774
 aws-config = { version = "1.5" }
 aws-sdk-s3 = { version = "1.65", default-features = false, features = ["sigv4a", "default-https-client", "rt-tokio"] }
 aws-sdk-dynamodb = { version = "1.54", default-features = false, features = ["default-https-client", "rt-tokio"] }
-# The IP allowlist (src/ip_allowlist.rs) is re-read from its secret while the
-# task runs. 1.101 needs exactly the smithy runtime the lock already carries.
-aws-sdk-secretsmanager = { version = "1.101", default-features = false, features = ["default-https-client", "rt-tokio"] }
+# The IP allowlist (src/ip_allowlist.rs) is re-read from its SSM parameter while
+# the task runs. ~1.106 is the newest line that needs no smithy runtime newer than
+# the lock carries, as aws-sdk-cloudwatch below.
+aws-sdk-ssm = { version = "~1.106", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # Alarm metrics (src/alarm.rs): PutMetricData. ~1.106 is the newest line that
 # needs no smithy runtime newer than the lock carries; 1.107 and up pull a new one.
 aws-sdk-cloudwatch = { version = "~1.106", default-features = false, features = ["default-https-client", "rt-tokio"] }

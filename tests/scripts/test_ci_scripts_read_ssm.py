@@ -102,15 +102,6 @@ EXEMPT: dict[str, tuple[str, object]] = {
     "scripts/verificar_ssm_igual.py": (
         "compares each secret with its SSM copy; retired with the Terraform cut", ANY_LIVE),
     "tests/scripts/test_verificar_ssm_igual.py": ("the test of the above", ANY_LIVE),
-    "lambda/balances/handler.py": (
-        "the balances Lambda reads facilitator-rpc-mainnet until it is moved to SSM",
-        Live({"facilitator-rpc-mainnet"})),
-    ".claude/skills/rpc-health/scripts/swap_secret_rpc.py": (
-        "keeps the RPC bundle the balances Lambda reads in step, until the Lambda reads SSM",
-        Live({"facilitator-rpc-mainnet", "facilitator-rpc-testnet", "facilitator-bazaar-admin-token"})),
-    "Cargo.toml": ("aws-sdk-secretsmanager, for src/ip_allowlist.rs until it reads SSM", set()),
-    "src/ip_allowlist.rs": ("reads uvd/allowlist/home from Secrets Manager until it reads SSM", set()),
-    "src/main.rs": ("starts the IP allowlist above", set()),
     "tests/scripts/test_ci_bazaar_token.py": (
         "asserts no Terraform secret holds the bazaar token; calls nothing",
         {"facilitator-bazaar-admin-token", "facilitator-bazaar-admin-token-old"}),
@@ -138,8 +129,11 @@ EXEMPT: dict[str, tuple[str, object]] = {
 
 
 def tracked() -> list[Path]:
+    """Every file git knows or would add: tracked, or new and not ignored."""
     try:
-        out = subprocess.run(["git", "ls-files", "-z"], cwd=REPO, capture_output=True, check=True)
+        # Tracked files and new ones not ignored: a file is checked before it is committed too.
+        out = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard"], cwd=REPO,
+                             capture_output=True, check=True)
         return [REPO / p for p in out.stdout.decode().split("\0") if p]
     except (OSError, subprocess.CalledProcessError):
         return [p for p in REPO.rglob("*") if ".git" not in p.parts and "target" not in p.parts]
@@ -504,8 +498,9 @@ class ValidateSecretsReadsWhatTheTaskReads(unittest.TestCase):
 
 
 class SwapScriptKeepsUrlsOutOfArgv(unittest.TestCase):
-    """The rpc-health swap writes the parameter and the Secrets Manager bundle, both holding URLs
-    with API keys: neither value may appear in any aws argv, where `ps` shows it."""
+    """The rpc-health swap writes the parameter the task and the balances Lambda read, a URL with
+    its API key: it may appear in no aws argv, where `ps` shows it, and Secrets Manager is not
+    touched."""
 
     SCRIPT = REPO / ".claude" / "skills" / "rpc-health" / "scripts" / "swap_secret_rpc.py"
     KEYED = "https://keyed.example/SECRET-API-KEY-1"
@@ -556,11 +551,10 @@ class SwapScriptKeepsUrlsOutOfArgv(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             final = json.loads(state.read_text())
             self.assertEqual(final["param"], self.NEW)
-            self.assertEqual(final["bundle"]["celo"], self.NEW)
-            self.assertEqual(final["bundle"]["base"], "https://other.example/SECRET-API-KEY-3")
+            self.assertEqual(final["bundle"]["celo"], self.KEYED, "the Secrets Manager bundle is not touched")
             argv = log.read_text()
-            self.assertIn("update-secret", argv)
             self.assertIn("put-parameter", argv)
+            self.assertNotIn("secretsmanager", argv)
             self.assertNotIn("SECRET-API-KEY", argv, "a URL with its key reached argv")
             self.assertNotIn("SECRET-API-KEY", run.stdout + run.stderr, "a URL with its key was printed")
 

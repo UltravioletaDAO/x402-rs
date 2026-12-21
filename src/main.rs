@@ -635,18 +635,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A recognized stack identity gets `x-ratelimit-exempt` instead.
     //
     // So does a client address on the IP allowlist (decision 144: the
-    // operator's own tests carry no key). The list lives in a Secrets Manager
-    // secret and is re-read while the task runs, so a new address needs no
+    // operator's own tests carry no key). The list lives in an SSM SecureString
+    // parameter and is re-read while the task runs, so a new address needs no
     // deploy; it never reaches an application log (src/ip_allowlist.rs).
-    // Disabled, and no AWS call made, without UVD_IP_ALLOWLIST_SECRET.
+    // Disabled, and no AWS call made, without UVD_IP_ALLOWLIST_PARAMETER.
     let policy = rate_policy::RatePolicy::from_env();
-    if let Some(secret) = policy.allowlist().source().map(str::to_owned) {
+    if let Some(parameter) = policy.allowlist().source().map(str::to_owned) {
         let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-        let client = aws_sdk_secretsmanager::Client::new(&config);
+        let client = aws_sdk_ssm::Client::new(&config);
         policy.allowlist().spawn_refresher(move || {
             let client = client.clone();
-            let secret = secret.clone();
-            async move { ip_allowlist::read_secret(&client, &secret).await }
+            let parameter = parameter.clone();
+            async move { ip_allowlist::read_parameter(&client, &parameter).await }
         });
     }
     let admission = rate_policy::Admission::from_env(&policy);

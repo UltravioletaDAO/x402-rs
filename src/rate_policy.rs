@@ -3491,7 +3491,7 @@ mod tests {
     }
 
     /// Production turns the list on: `RatePolicy::from_env` reads it from the
-    /// environment, and `main` keeps it fresh with the Secrets Manager reader.
+    /// environment, and `main` keeps it fresh with the SSM reader.
     /// Without either no address would ever be exempt -- failing closed, but
     /// failing the decision.
     #[test]
@@ -3500,7 +3500,7 @@ mod tests {
         assert!(policy_src.contains(concat!("allowlist: Arc::new(IpAllowlist::", "from_env()),")));
         let main = include_str!("main.rs");
         assert!(main.contains("policy.allowlist().spawn_refresher("));
-        assert!(main.contains("ip_allowlist::read_secret(&client, &secret)"));
+        assert!(main.contains("ip_allowlist::read_parameter(&client, &parameter)"));
         let refresher_at = main.find("policy.allowlist().spawn_refresher(").unwrap();
         let admission_at = main
             .find("rate_policy::Admission::from_env(&policy)")

@@ -187,13 +187,13 @@ removed {
 # ----------------------------------------------------------------------------
 
 # The client addresses that skip the per-IP rate policy -- the owner's tests from
-# home, which carry no stack key (decision 144) -- live in var.ip_allowlist_secret_name
-# (uvd/allowlist/home). It is ONE secret for the whole stack, created and loaded
-# by hand outside Terraform, and deliberately declared by no repository: two
-# states declaring it would collide on the second apply. This one only reads it,
+# home, which carry no stack key (decision 144) -- live in var.ip_allowlist_parameter_name
+# (/uvd/allowlist/home). It is ONE SSM parameter for the whole stack, written by
+# hand outside Terraform, and deliberately declared by no repository: two states
+# declaring it would collide on the second apply. This one only reads it,
 # by name (aws_iam_role_policy.ip_allowlist_read in main.tf). The task reads it
 # itself, at runtime and again every refresh -- not through the task
-# definition -- so a new address needs no deploy, and a secret that does not
+# definition -- so a new address needs no deploy, and a parameter that does not
 # exist yet is an empty list, not a task that fails to start.
 
 # ============================================================================

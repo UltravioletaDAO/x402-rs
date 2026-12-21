@@ -102,9 +102,6 @@ EXEMPT: dict[str, tuple[str, object]] = {
     "scripts/verificar_ssm_igual.py": (
         "compares each secret with its SSM copy; retired with the Terraform cut", ANY_LIVE),
     "tests/scripts/test_verificar_ssm_igual.py": ("the test of the above", ANY_LIVE),
-    "Cargo.toml": ("aws-sdk-secretsmanager, for src/ip_allowlist.rs until it reads SSM", set()),
-    "src/ip_allowlist.rs": ("reads uvd/allowlist/home from Secrets Manager until it reads SSM", set()),
-    "src/main.rs": ("starts the IP allowlist above", set()),
     "tests/scripts/test_ci_bazaar_token.py": (
         "asserts no Terraform secret holds the bazaar token; calls nothing",
         {"facilitator-bazaar-admin-token", "facilitator-bazaar-admin-token-old"}),

@@ -8,10 +8,10 @@
 //!
 //! The list is not configuration baked into the task. Such an address changes
 //! when its provider says so, and it must never sit in a repository, a task
-//! definition, an application log or a page. So it lives in one Secrets
-//! Manager secret, named by `UVD_IP_ALLOWLIST_SECRET`, and every task re-reads
-//! it every `UVD_IP_ALLOWLIST_REFRESH_SECS` ([`DEFAULT_REFRESH_SECS`]): a new
-//! address takes effect within one refresh, with no deploy.
+//! definition, an application log or a page. So it lives in one SSM
+//! SecureString parameter, named by `UVD_IP_ALLOWLIST_PARAMETER`, and every task
+//! re-reads it every `UVD_IP_ALLOWLIST_REFRESH_SECS` ([`DEFAULT_REFRESH_SECS`]):
+//! a new address takes effect within one refresh, with no deploy.
 //!
 //! An address on the list skips what a recognized key skips -- the per-IP
 //! budgets and the per-address in-flight ceiling -- and nothing else. The body
@@ -25,11 +25,11 @@
 //! appended last to `X-Forwarded-For`. Entries a client wrote in front of it
 //! are never read, so naming a listed address in that header buys nothing.
 //!
-//! # The secret
+//! # The parameter
 //!
-//! One secret for the whole stack (`uvd/allowlist/home` in production), which
-//! the operator creates and loads by hand, outside Terraform; each service
-//! reads it in its own region by name. Its form is a JSON array of strings;
+//! One parameter for the whole stack (`/uvd/allowlist/home` in production),
+//! which the operator writes by hand, outside Terraform; each service reads it
+//! in its own region by name, decrypted. Its form is a JSON array of strings;
 //! entries separated by commas, semicolons or white space are read too. An entry
 //! is an address or a CIDR prefix (an IPv6 address may rotate inside its
 //! prefix). Refused, and logged by position and reason but never by value:
@@ -47,16 +47,16 @@
 //!
 //! # Failing closed
 //!
-//! Without `UVD_IP_ALLOWLIST_SECRET` the list is disabled and nothing calls
-//! AWS. A secret that does not exist, or holds no value yet, is an empty list
+//! Without `UVD_IP_ALLOWLIST_PARAMETER` the list is disabled and nothing calls
+//! AWS. A parameter that does not exist, or holds no value, is an empty list
 //! (`missing`), and so is a document that is not a list -- even over a list
 //! read before. A read that fails (permissions, throttling, the network, no
 //! answer within the read timeout) keeps the last list until
 //! [`EMPTIED_AFTER_FAILED_READS`] reads in a row have failed, and then empties
 //! it (`failing`): an address from that long ago may belong to somebody else
-//! now. A role allowed to read the secret only by name, as production's is, is
-//! answered with an access denial for a secret that does not exist: that is a
-//! failing read, not a missing one. And whatever happens to the refresher, a
+//! now. A role refused the parameter (a policy that names another one) is
+//! answered with an access denial: that is a failing read, not a missing one.
+//! And whatever happens to the refresher, a
 //! list that has not been read for one read longer than that counts as empty.
 
 use std::future::Future;
@@ -68,11 +68,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-/// The name of the Secrets Manager secret that holds the list. Unset or empty
-/// disables the list.
-pub const ENV_SECRET: &str = "UVD_IP_ALLOWLIST_SECRET";
+/// The name of the SSM parameter that holds the list. Unset or empty disables
+/// the list.
+pub const ENV_PARAMETER: &str = "UVD_IP_ALLOWLIST_PARAMETER";
 
-/// Seconds between two reads of the secret.
+/// Seconds between two reads of the parameter.
 pub const ENV_REFRESH_SECS: &str = "UVD_IP_ALLOWLIST_REFRESH_SECS";
 
 /// Five minutes: how long a new address waits to be honoured, for 288 reads a
@@ -227,7 +227,7 @@ fn parse_entry(raw: &str) -> Result<Prefix, Refusal> {
     Ok(Prefix { network, len })
 }
 
-/// What one reading of the secret yielded.
+/// What one reading of the parameter yielded.
 struct Parsed {
     entries: Vec<Prefix>,
     /// Position of each refused entry, and why.
@@ -299,14 +299,14 @@ fn push_words(text: &str, items: &mut Vec<Option<String>>) {
 // The list
 // ============================================================================
 
-/// How the last read of the secret went.
+/// How the last read of the parameter went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastRead {
     Never,
     Ok,
     /// Read, and not a list (it starts like JSON and is not an array): empty.
     Unreadable,
-    /// The secret does not exist or holds no value: an empty list.
+    /// The parameter does not exist or holds no value: an empty list.
     Missing,
     Failing,
 }
@@ -332,13 +332,13 @@ struct State {
     fingerprint: Option<[u8; 32]>,
     /// That document was not a list.
     unreadable: bool,
-    /// The last read that reached the secret, with or without a value.
+    /// The last read that reached the parameter, with or without a value.
     read_at: Option<Instant>,
 }
 
 /// The addresses exempt from the per-IP policy, re-read from their secret.
 ///
-/// `Debug` prints the secret's name and a count, never an address.
+/// `Debug` prints the parameter's name and a count, never an address.
 pub struct IpAllowlist {
     source: Option<String>,
     refresh: Duration,
@@ -383,7 +383,7 @@ impl IpAllowlist {
     }
 
     fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
-        let source = lookup(ENV_SECRET)
+        let source = lookup(ENV_PARAMETER)
             .map(|name| name.trim().to_string())
             .filter(|name| !name.is_empty());
         let refresh_secs = match lookup(ENV_REFRESH_SECS) {
@@ -402,13 +402,13 @@ impl IpAllowlist {
         };
         match &source {
             Some(name) => info!(
-                secret = %name,
+                parameter = %name,
                 refresh_secs,
-                "IP allowlist: read from Secrets Manager (addresses are never logged)"
+                "IP allowlist: read from SSM (addresses are never logged)"
             ),
             None => info!(
-                variable = ENV_SECRET,
-                "IP allowlist disabled: no secret configured"
+                variable = ENV_PARAMETER,
+                "IP allowlist disabled: no parameter configured"
             ),
         }
         Self::new(source, Duration::from_secs(refresh_secs))
@@ -435,7 +435,7 @@ impl IpAllowlist {
         }
     }
 
-    /// The secret's name, when the list is enabled.
+    /// The parameter's name, when the list is enabled.
     pub fn source(&self) -> Option<&str> {
         self.source.as_deref()
     }
@@ -453,7 +453,7 @@ impl IpAllowlist {
         self.state.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// How long a list may go without a read that reached the secret before it
+    /// How long a list may go without a read that reached the parameter before it
     /// counts as empty: one read past the point where the failed reads alone
     /// empty it. The backstop for a refresher that stopped running at all.
     fn stale_after(&self) -> Duration {
@@ -484,7 +484,7 @@ impl IpAllowlist {
         entries.iter().any(|prefix| prefix.contains(ip))
     }
 
-    /// Take in one read of the secret: its document, `None` when it does not
+    /// Take in one read of the parameter: its document, `None` when it does not
     /// exist or holds no value, or the error that kept it from being read.
     pub fn apply(&self, read: Result<Option<String>, String>) {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -495,7 +495,7 @@ impl IpAllowlist {
                     let parsed = parse(&raw);
                     if parsed.unreadable {
                         warn!(
-                            "IP allowlist: the secret starts like JSON and is not a JSON \
+                            "IP allowlist: the parameter starts like JSON and is not a JSON \
                              array; no address is exempt"
                         );
                     }
@@ -525,7 +525,7 @@ impl IpAllowlist {
             }
             Ok(None) => {
                 if state.last_read != LastRead::Missing {
-                    info!("IP allowlist: the secret does not exist or holds no value; no address is exempt");
+                    info!("IP allowlist: the parameter does not exist or holds no value; no address is exempt");
                 }
                 state.entries = Arc::from(Vec::new());
                 state.fingerprint = None;
@@ -541,7 +541,7 @@ impl IpAllowlist {
                     warn!(
                         failed_reads,
                         error = %error,
-                        "IP allowlist: the secret could not be read"
+                        "IP allowlist: the parameter could not be read"
                     );
                 }
                 if failed_reads >= EMPTIED_AFTER_FAILED_READS && !state.entries.is_empty() {
@@ -584,7 +584,7 @@ impl IpAllowlist {
 
     /// What `GET /config` says about the list: whether it is on, how many
     /// entries are in force and how the last read went. Never an address, nor
-    /// the secret's name.
+    /// the parameter's name.
     pub fn summary(&self) -> Value {
         let state = self.state();
         let stale = state.read_at.is_some() && self.is_stale(&state);
@@ -596,7 +596,7 @@ impl IpAllowlist {
             "keyedOn": "client IP: the last X-Forwarded-For entry, else the TCP peer",
             "exemptHeader": format!("x-ratelimit-exempt: {EXEMPT_AS}"),
             "configuration": format!(
-                "{ENV_SECRET} (the name of the Secrets Manager secret holding the list; unset \
+                "{ENV_PARAMETER} (the name of the SSM parameter holding the list; unset \
                  disables it) and {ENV_REFRESH_SECS} ({MIN_REFRESH_SECS}-{MAX_REFRESH_SECS}, \
                  default {DEFAULT_REFRESH_SECS})"
             ),
@@ -604,22 +604,34 @@ impl IpAllowlist {
     }
 }
 
-/// One read of the secret named `name`. `Ok(None)` when it does not exist or
-/// holds no value yet: an empty list, not a failure.
-pub async fn read_secret(
-    client: &aws_sdk_secretsmanager::Client,
+/// One read of the parameter named `name`, decrypted. `Ok(None)` when it does
+/// not exist: an empty list, not a failure.
+pub async fn read_parameter(
+    client: &aws_sdk_ssm::Client,
     name: &str,
 ) -> Result<Option<String>, String> {
-    match client.get_secret_value().secret_id(name).send().await {
-        Ok(output) => Ok(Some(output.secret_string().unwrap_or_default().to_string())),
+    match client
+        .get_parameter()
+        .name(name)
+        .with_decryption(true)
+        .send()
+        .await
+    {
+        Ok(output) => Ok(Some(
+            output
+                .parameter()
+                .and_then(|parameter| parameter.value())
+                .unwrap_or_default()
+                .to_string(),
+        )),
         Err(error) => {
             if error
                 .as_service_error()
-                .is_some_and(|e| e.is_resource_not_found_exception())
+                .is_some_and(|e| e.is_parameter_not_found())
             {
                 Ok(None)
             } else {
-                Err(aws_sdk_secretsmanager::error::DisplayErrorContext(&error).to_string())
+                Err(aws_sdk_ssm::error::DisplayErrorContext(&error).to_string())
             }
         }
     }
@@ -628,6 +640,122 @@ pub async fn read_secret(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-request-per-connection HTTP stub that answers like SSM's JSON API: each
+    /// connection gets the next `(status, body)`. Returns its address.
+    async fn ssm_stub(answers: Vec<(u16, &'static str)>) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for (status, body) in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                // Read the head, then as much body as Content-Length says.
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().to_string())
+                            })
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/x-amz-json-1.1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(body.as_bytes()).await.unwrap();
+                socket.shutdown().await.ok();
+            }
+        });
+        addr
+    }
+
+    fn ssm_client(addr: std::net::SocketAddr) -> aws_sdk_ssm::Client {
+        let config = aws_sdk_ssm::Config::builder()
+            .behavior_version(aws_sdk_ssm::config::BehaviorVersion::latest())
+            .region(aws_sdk_ssm::config::Region::new("us-east-2"))
+            .credentials_provider(aws_sdk_ssm::config::Credentials::new(
+                "AKIDTEST", "secret", None, None, "test",
+            ))
+            .endpoint_url(format!("http://{addr}"))
+            .retry_config(aws_sdk_ssm::config::retry::RetryConfig::disabled())
+            .build();
+        aws_sdk_ssm::Client::from_conf(config)
+    }
+
+    /// What one read of the parameter yields, from SSM's own answers: the value, `None` for a
+    /// parameter that does not exist (an empty list), an error for anything else (a failing
+    /// read, never a missing one).
+    #[tokio::test]
+    async fn a_read_maps_what_ssm_answers() {
+        let addr = ssm_stub(vec![
+            (200, r#"{"Parameter":{"Name":"/uvd/allowlist/home","Type":"SecureString","Value":"[\"203.0.113.7\"]","Version":1}}"#),
+            (400, r#"{"__type":"ParameterNotFound","message":"no such parameter"}"#),
+            (400, r#"{"__type":"AccessDeniedException","message":"not authorized"}"#),
+        ])
+        .await;
+        let client = ssm_client(addr);
+        assert_eq!(
+            read_parameter(&client, "/uvd/allowlist/home").await,
+            Ok(Some(r#"["203.0.113.7"]"#.to_string()))
+        );
+        assert_eq!(
+            read_parameter(&client, "/uvd/allowlist/home").await,
+            Ok(None)
+        );
+        let denied = read_parameter(&client, "/uvd/allowlist/home").await;
+        assert!(
+            denied.as_ref().is_err_and(|e| e.contains("AccessDenied")),
+            "{denied:?}"
+        );
+    }
+
+    /// The read against SSM itself, with whatever credentials the environment has: the
+    /// production parameter yields entries (counted, never shown), and a name that does not
+    /// exist is `Ok(None)`, an empty list, not a failure. Ignored, and off unless
+    /// IP_ALLOWLIST_SMOKE=1: it reads AWS.
+    ///   IP_ALLOWLIST_SMOKE=1 cargo test -p x402-rs --lib -- --ignored ip_allowlist::tests::ssm_answers_the_reads
+    #[tokio::test]
+    #[ignore]
+    async fn ssm_answers_the_reads() {
+        if std::env::var("IP_ALLOWLIST_SMOKE").as_deref() != Ok("1") {
+            return;
+        }
+        let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        let client = aws_sdk_ssm::Client::new(&config);
+        let list = IpAllowlist::new(
+            Some("/uvd/allowlist/home".to_string()),
+            Duration::from_secs(300),
+        );
+        list.apply(read_parameter(&client, "/uvd/allowlist/home").await);
+        assert!(
+            !list.is_empty(),
+            "the production parameter holds at least one entry"
+        );
+        println!("/uvd/allowlist/home: {} entries", list.len());
+        assert_eq!(
+            read_parameter(&client, "/uvd/allowlist/does-not-exist-x402-smoke").await,
+            Ok(None),
+            "a parameter that does not exist reads as missing"
+        );
+    }
     use std::collections::HashMap;
 
     fn ip(s: &str) -> IpAddr {
@@ -841,7 +969,7 @@ mod tests {
         list.apply(Err("AccessDeniedException".to_string()));
         assert!(list.is_empty(), "a stale list outlived its reads");
 
-        // The secret is readable again: the same document comes back.
+        // The parameter is readable again: the same document comes back.
         list.apply(Ok(Some("198.51.100.7".to_string())));
         assert!(list.contains(ip("198.51.100.7")));
         assert_eq!(list.state().failed_reads, 0);
@@ -851,11 +979,11 @@ mod tests {
     fn the_secret_and_its_refresh_are_read_defensively() {
         let disabled = IpAllowlist::from_lookup(lookup(&[]));
         assert_eq!(disabled.source(), None);
-        let blank = IpAllowlist::from_lookup(lookup(&[(ENV_SECRET, "  ")]));
+        let blank = IpAllowlist::from_lookup(lookup(&[(ENV_PARAMETER, "  ")]));
         assert_eq!(blank.source(), None);
 
-        let on = IpAllowlist::from_lookup(lookup(&[(ENV_SECRET, " uvd/allowlist/home ")]));
-        assert_eq!(on.source(), Some("uvd/allowlist/home"));
+        let on = IpAllowlist::from_lookup(lookup(&[(ENV_PARAMETER, " /uvd/allowlist/home ")]));
+        assert_eq!(on.source(), Some("/uvd/allowlist/home"));
         assert_eq!(on.refresh, Duration::from_secs(DEFAULT_REFRESH_SECS));
         assert!(on.is_empty(), "nothing is exempt before the first read");
         assert_eq!(on.state().last_read, LastRead::Never);
@@ -869,7 +997,7 @@ mod tests {
             ("5m", DEFAULT_REFRESH_SECS),
         ] {
             let list = IpAllowlist::from_lookup(lookup(&[
-                (ENV_SECRET, "uvd/allowlist/home"),
+                (ENV_PARAMETER, "/uvd/allowlist/home"),
                 (ENV_REFRESH_SECS, raw),
             ]));
             assert_eq!(list.refresh, Duration::from_secs(secs), "{raw}");
@@ -890,11 +1018,11 @@ mod tests {
         assert_eq!(list.summary()["lastRead"], "ok");
         assert!(
             list.summary().get("secret").is_none(),
-            "the summary names the secret"
+            "the summary names the parameter"
         );
     }
 
-    /// The refresher reads the secret again on its own, so a new address takes
+    /// The refresher reads the parameter again on its own, so a new address takes
     /// effect without a restart, and a disabled list spawns nothing.
     #[tokio::test]
     async fn the_refresher_picks_up_a_new_address_without_a_restart() {
@@ -983,7 +1111,7 @@ mod tests {
         list.apply(Ok(Some("198.51.100.7".to_string())));
         assert!(list.contains(ip("198.51.100.7")));
         // Production's numbers: about twenty minutes without a read that
-        // reached the secret, against fifteen for three failed reads.
+        // reached the parameter, against fifteen for three failed reads.
         let production = IpAllowlist::for_tests("198.51.100.7");
         assert_eq!(production.stale_after(), Duration::from_secs(4 * 310));
     }

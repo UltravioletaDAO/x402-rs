@@ -1,5 +1,7 @@
 # Secrets Management - Production Infrastructure
 
+> **Since owner's decision 375 no Terraform reads a Secrets Manager secret**: the `data "aws_secretsmanager_secret"` lookups shown below, and the execution role's `secretsmanager:GetSecretValue`, are gone, and the originals are deleted after that deploy. The snippets below are the old pattern and history. A new secret is an SSM SecureString under `/facilitator/` on `alias/facilitator-bazaar-admin-token`, mapped in `secrets.tf` by a composed ARN; `validate_secrets.sh` checks that every parameter the registered task definition names exists.
+
 > **Since owner's decision 266 the task definition reads every secret from SSM Parameter Store** (`/facilitator/<secret name minus "facilitator-">[/<field>]`, see `secrets.tf` and CLAUDE.md, "AWS Secrets Manager (Production)"), **not from the Secrets Manager secrets this document describes.** Every procedure below that writes a secret (new wallet, new RPC, rotation) must write the parameter too, or the task never sees it: a rotation done only here leaves the task signing with the old key.
 
 This document explains how secrets are managed in the Facilitator production deployment and how to add new networks without breaking production.

@@ -107,11 +107,6 @@ alb_access_logs_enabled = true
 domain_name      = "facilitator.ultravioletadao.xyz"
 hosted_zone_name = "ultravioletadao.xyz"
 
-# Secrets Manager entry NAMES (identifiers, never contents)
-evm_secret_name       = "facilitator-evm-private-key"
-solana_secret_name    = "facilitator-solana-keypair"
-quicknode_secret_name = "facilitator-quicknode-base-rpc"
-
 # Escrow lifecycle orders (release / refundInEscrow on POST /settle).
 # off -> log on 2026-09-05: verify-and-report only, nothing is rejected yet.
 # See var.escrow_lifecycle_auth before touching this: "enforce" cuts off every

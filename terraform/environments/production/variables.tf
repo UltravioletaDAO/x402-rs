@@ -204,24 +204,6 @@ variable "hosted_zone_name" {
   default     = "ultravioletadao.xyz"
 }
 
-variable "evm_secret_name" {
-  description = "AWS Secrets Manager secret name for EVM private key"
-  type        = string
-  default     = "facilitator-evm-private-key"
-}
-
-variable "solana_secret_name" {
-  description = "AWS Secrets Manager secret name for Solana keypair"
-  type        = string
-  default     = "facilitator-solana-keypair"
-}
-
-variable "quicknode_secret_name" {
-  description = "AWS Secrets Manager secret name for QuickNode RPC (optional)"
-  type        = string
-  default     = "facilitator-quicknode-base-rpc"
-}
-
 variable "log_retention_days" {
   description = <<-EOT
     CloudWatch log retention in days for /ecs/facilitator-<environment>.
@@ -304,9 +286,9 @@ variable "enable_dx402" {
     cost effectively nothing idle — so provisioning and switching on are separate
     steps. This flag only controls the environment the container receives.
 
-    Prerequisite: the secret `facilitator-dx402-signing-key` must EXIST before
-    setting this to true, or the apply fails resolving the data source. Create it
-    with scripts/dx402-bootstrap-secret.sh.
+    Prerequisite: the SSM parameter /facilitator/dx402-signing-key/private_key
+    must EXIST before setting this to true, or the task does not start: the task
+    definition names it (secrets.tf). validate_secrets.sh checks it.
 
     Off, the facilitator never advertises `durable-evidence` in /supported and
     the /dx402/* routes are not registered at all, so nothing on the payment path
@@ -559,15 +541,13 @@ variable "stack_key_emporium_loaded" {
     Set true once the SSM SecureString /facilitator/stack-key-digest-emporium/sha256
     exists, on alias/facilitator-bazaar-admin-token, AND holds the digest of
     Emporium's stack key: that parameter is what the task definition reads
-    (secrets.tf, decision 266), not the facilitator-stack-key-digest-emporium
-    secret. Until then the task definition does not reference the parameter
-    (nor the execution role's Secrets Manager grant the secret): ECS refuses to
-    start a task whose valueFrom names a parameter that does not exist. Emporium is listed in GET /config as inactive
+    (secrets.tf, decision 266). Until then the task definition does not
+    reference the parameter: ECS refuses to start a task whose valueFrom names a
+    parameter that does not exist. Emporium is listed in GET /config as inactive
     meanwhile.
 
-    Flipping it changes aws_iam_role_policy.secrets_access, which the CI user
-    cannot write: apply that policy by hand before the merge that flips it
-    (scripts/drift_gate_iam.py prints the command).
+    Flipping it changes only the task definition, which the image deploy applies:
+    the execution role reads every /facilitator/ parameter already.
   EOT
   type        = bool
   default     = false

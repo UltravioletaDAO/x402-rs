@@ -1,8 +1,5 @@
-# Dedicated Ed25519 receipt key. Provision the secret out of band before the
-# first deployment; Terraform never reads its private value into state.
-data "aws_secretsmanager_secret" "facilitator_receipt_key" {
-  name = "facilitator-receipt-signing-key"
-}
+# Dedicated Ed25519 receipt key, read from its SSM parameter. Put it there out
+# of band before the first deployment; Terraform never reads it into state.
 
 locals {
   # The SSM copy of the secret's private_key field (secrets.tf, decision 266).

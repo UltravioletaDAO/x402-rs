@@ -6,7 +6,9 @@
 # secrets.tf): the field parameter where the task reads a field
 # (/facilitator/<name>/private_key, NEAR's account_id too), the whole parameter where it
 # reads the whole value (Stellar), and the per-network RPC parameters -- never the
-# whole-JSON copies beside the fields, which nothing keeps current.
+# whole-JSON copies beside the fields, which nothing keeps current. And that every
+# parameter the registered task definition names exists: Terraform reads no secret at plan
+# time (decision 375), so a missing one shows up only as a task that does not start.
 #
 # Usage:
 #   ./validate_secrets.sh [--region us-east-2]
@@ -285,6 +287,51 @@ fi
 echo ""
 
 # ============================================================================
+# Every parameter the task definition names
+# ============================================================================
+# The registered task definition is what the next task reads. Each of its secrets has to be
+# an SSM parameter (never a Secrets Manager ARN: those originals are deleted, decision 375)
+# that exists. Metadata only, through describe-parameters: no value is read here.
+
+info "Checking every parameter the task definition names..."
+echo ""
+
+TASK_FAMILY="${TASK_FAMILY:-facilitator-production}"
+SSM_PARAMETER_ARN='^arn:aws:ssm:[^:]+:[0-9]+:parameter/'
+if value_froms=$(aws ecs describe-task-definition --task-definition "$TASK_FAMILY" --region "$REGION" \
+        --query 'taskDefinition.containerDefinitions[].secrets[].valueFrom' --output json 2> /dev/null) &&
+    echo "$value_froms" | jq -e 'type == "array" and length > 0' > /dev/null 2>&1; then
+    while IFS= read -r other; do
+        [ -n "$other" ] && error "the task definition reads a secret outside SSM: ${other##*:secret:}"
+    done < <(echo "$value_froms" | jq -r --arg re "$SSM_PARAMETER_ARN" '.[] | select(test($re) | not)')
+    mapfile -t wanted < <(echo "$value_froms" |
+        jq -r --arg re "$SSM_PARAMETER_ARN" '.[] | select(test($re)) | sub("^arn:aws:ssm:[^:]+:[0-9]+:parameter"; "")' |
+        sort -u)
+    found=""
+    for ((i = 0; i < ${#wanted[@]}; i += 10)); do
+        chunk=$(IFS=,; echo "${wanted[*]:i:10}")
+        found+=$(aws ssm describe-parameters --region "$REGION" \
+            --parameter-filters "Key=Name,Option=Equals,Values=$chunk" \
+            --query 'Parameters[].Name' --output text 2> /dev/null | tr '\t' '\n' || true)
+        found+=$'\n'
+    done
+    missing=0
+    for name in "${wanted[@]}"; do
+        if ! grep -qxF -- "$name" <<< "$found"; then
+            error "$name: named by the task definition $TASK_FAMILY, not found in SSM"
+            missing=$((missing + 1))
+        fi
+    done
+    if [ "$missing" -eq 0 ]; then
+        success "All ${#wanted[@]} parameters the task definition $TASK_FAMILY names exist in SSM"
+    fi
+else
+    error "Could not read the secrets of the task definition $TASK_FAMILY"
+fi
+
+echo ""
+
+# ============================================================================
 # Summary
 # ============================================================================
 
@@ -292,13 +339,13 @@ echo "==========================================================================
 if [ $FAILED -eq 0 ]; then
     success "All secrets validated successfully!"
     echo ""
-    info "Terraform can safely deploy with these secrets."
+    info "A task started from this task definition finds every parameter it reads."
     echo "============================================================================"
     exit 0
 else
     error "Some secrets are missing or invalid!"
     echo ""
-    info "Fix the errors above before running 'terraform apply'."
+    info "Fix the errors above before a deploy: a task that misses a parameter does not start."
     info "See SECRETS_MANAGEMENT.md for secret structure and creation instructions."
     echo "============================================================================"
     exit 1

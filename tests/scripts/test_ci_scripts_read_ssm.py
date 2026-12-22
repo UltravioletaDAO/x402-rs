@@ -380,27 +380,40 @@ class ValidateSecretsReadsWhatTheTaskReads(unittest.TestCase):
         self.assertGreaterEqual(len(task), 16)
         self.assertEqual(self.script_reads(), task)
 
-    def test_the_script_asks_ssm_for_those_parameters(self):
-        """The script itself, against a stub `aws`: the names it asks SSM for, not the ones a
-        reading of its text predicts."""
-        import json
-        wallets = {f"/facilitator{p}" for p in self.task_reads()}
+    # Assembled, so no line of this file is an account-bearing ARN or a secret name with its
+    # suffix (.github/workflows/no-account-id.yml), as in test_verificar_ssm_igual.py.
+    ACCOUNT = "1111" + "22223333"
+    ARN = "arn:aws:ssm:us-east-2:" + ACCOUNT + ":parameter"
+    OUTSIDE = "facilitator-x" + "-" + "AbCd" + "Ef" + ":token::"
+
+    def wallet_values(self) -> dict[str, str]:
         values = {}
-        for name in wallets:
+        for name in (f"/facilitator{p}" for p in self.task_reads()):
             last = name.rsplit("/", 1)[-1]
             values[name] = ("uvd-facilitator.near" if last == "account_id"
                             else " ".join(["word"] * 25) if "algorand" in name
                             else "SB" + "A" * 54 if "stellar" in name else "set")
+        return values
+
+    def run_script(self, values: dict[str, str], task_secrets: list[str] | None, existing: set[str]):
+        """validate_secrets.sh against a stub `aws`: `values` are the parameters it may read,
+        `task_secrets` the valueFroms of the registered task definition (None: the call fails),
+        `existing` the names describe-parameters finds. Returns the run, the names read with
+        get-parameter, and every call made."""
+        import json
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            log = tmp / "asked"
+            log, calls = tmp / "asked", tmp / "calls"
             stub = tmp / "aws"
             stub.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
                 f"values = json.loads({json.dumps(json.dumps(values))})\n"
+                f"task_secrets = json.loads({json.dumps(json.dumps(task_secrets))})\n"
+                f"existing = set(json.loads({json.dumps(json.dumps(sorted(existing)))}))\n"
                 "args = sys.argv[1:]\n"
                 f"log = open({str(log)!r}, 'a')\n"
+                f"open({str(calls)!r}, 'a').write(json.dumps(args) + '\\n')\n"
                 "if args[:2] == ['ssm', 'get-parameter']:\n"
                 "    name = args[args.index('--name') + 1]\n"
                 "    log.write(name + '\\n')\n"
@@ -409,16 +422,79 @@ class ValidateSecretsReadsWhatTheTaskReads(unittest.TestCase):
                 "    print(values[name])\n"
                 "elif args[:2] == ['ssm', 'get-parameters-by-path']:\n"
                 "    path = args[args.index('--path') + 1]\n"
-                "    print(json.dumps([{'k': path + 'base', 'v': 'https://rpc.example/x'}]))\n",
+                "    print(json.dumps([{'k': path + 'base', 'v': 'https://rpc.example/x'}]))\n"
+                "elif args[:2] == ['ecs', 'describe-task-definition']:\n"
+                "    if task_secrets is None:\n"
+                "        sys.exit(254)\n"
+                "    print(json.dumps(task_secrets))\n"
+                "elif args[:2] == ['ssm', 'describe-parameters']:\n"
+                "    spec = args[args.index('--parameter-filters') + 1]\n"
+                "    asked = spec.split('Values=', 1)[1].split(',')\n"
+                "    print('\\t'.join(n for n in asked if n in existing))\n",
                 encoding="utf-8",
             )
             stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
             env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}")
             run = subprocess.run(["bash", str(self.PRODUCTION / "validate_secrets.sh")], capture_output=True,
                                  text=True, env=env, timeout=120)
-            asked = set(log.read_text().split())
+            asked = set(log.read_text().split()) if log.exists() else set()
+            made = [json.loads(line) for line in calls.read_text().splitlines()]
+        return run, asked, made
+
+    def test_the_script_asks_ssm_for_those_parameters(self):
+        """The script itself, against a stub `aws`: the names it asks SSM for, not the ones a
+        reading of its text predicts."""
+        values = self.wallet_values()
+        run, asked, _ = self.run_script(values, [self.ARN + n for n in sorted(values)], set(values))
         self.assertEqual(run.returncode, 0, run.stdout[-2000:] + run.stderr[-2000:])
-        self.assertEqual(asked, wallets, "it asks for exactly the wallet parameters the task reads")
+        self.assertEqual(asked, set(values), "it asks for exactly the wallet parameters the task reads")
+
+    def test_every_parameter_the_task_definition_names_has_to_exist(self):
+        """Terraform reads no secret at plan time any more (decision 375): the script is what finds
+        a parameter the task definition names and SSM does not hold, before a task fails to start.
+        More than ten of them, so the describe-parameters calls go in batches; their values are
+        never read."""
+        values = self.wallet_values()
+        extra = [f"/facilitator/extra-{i}/token" for i in range(14)]
+        missing = extra[11]
+        names = sorted(values) + extra
+        run, asked, made = self.run_script(values, [self.ARN + n for n in names], set(names) - {missing})
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(f"{missing}: named by the task definition", run.stderr)
+        self.assertEqual(run.stderr.count("not found in SSM"), 1, run.stderr[-2000:])
+        self.assertFalse(asked & set(extra), "a parameter's value is read only for the wallets it checks")
+        batches = [c for c in made if c[:2] == ["ssm", "describe-parameters"]]
+        self.assertGreaterEqual(len(batches), 2)
+        for c in batches:
+            spec = c[c.index("--parameter-filters") + 1]
+            self.assertLessEqual(len(spec.split("Values=", 1)[1].split(",")), 10)
+
+    def test_a_secret_outside_ssm_fails(self):
+        """A task-definition secret that is a Secrets Manager ARN reads an original that is
+        deleted: the script names it and fails."""
+        values = self.wallet_values()
+        outside = "arn:aws:secretsmanager:us-east-2:" + self.ACCOUNT + ":secret:" + self.OUTSIDE
+        run, _, _ = self.run_script(values, [self.ARN + n for n in sorted(values)] + [outside], set(values))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("reads a secret outside SSM: " + self.OUTSIDE, run.stderr)
+
+    def test_a_name_is_found_only_whole(self):
+        """A parameter is there only if SSM answers its exact name: one that is the start of another
+        (/facilitator/x/token and /facilitator/x/token-old) is still missing."""
+        values = self.wallet_values()
+        short, longer = "/facilitator/x/token", "/facilitator/x/token-old"
+        names = sorted(values) + [short, longer]
+        run, _, _ = self.run_script(values, [self.ARN + n for n in names], set(values) | {longer})
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(f"{short}: named by the task definition", run.stderr)
+
+    def test_an_unreadable_task_definition_fails(self):
+        """Without the task definition the check has nothing to check: that is a failure, never a
+        warning the run walks past."""
+        values = self.wallet_values()
+        run, _, _ = self.run_script(values, None, set(values))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("Could not read the secrets of the task definition", run.stderr)
 
 
 class SwapScriptKeepsUrlsOutOfArgv(unittest.TestCase):

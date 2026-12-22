@@ -122,7 +122,7 @@ run "the_task_role_is_bounded_and_ci_writes_it_only_under_the_boundary" {
   }
 
   # The boundary itself: the facilitator's stores, its alarm metrics and the IP allowlist
-  # parameter, and nothing else. No IAM, STS, Secrets Manager or other service; "*" only for KMS, through the three stores' services, and
+  # parameter, and nothing else. No IAM, STS, Secrets Manager or other service; "*" only for KMS, through the two stores' services, and
   # for PutMetricData, into the alarms namespace only.
   assert {
     condition = alltrue(flatten([
@@ -130,11 +130,11 @@ run "the_task_role_is_bounded_and_ci_writes_it_only_under_the_boundary" {
         for action in flatten([b.Action]) :
         b.Effect == "Allow" && !endswith(action, "*") && (
           anytrue([for p in ["dynamodb:", "s3:", "kms:"] : startswith(action, p)]) ||
-          contains(["cloudwatch:PutMetricData", "ssm:GetParameter", "secretsmanager:GetSecretValue"], action)
+          contains(["cloudwatch:PutMetricData", "ssm:GetParameter"], action)
         )
       ]
     ]))
-    error_message = "The task role's boundary may name DynamoDB, S3 and KMS actions, cloudwatch:PutMetricData, ssm:GetParameter and secretsmanager:GetSecretValue, each by name."
+    error_message = "The task role's boundary may name DynamoDB, S3 and KMS actions, cloudwatch:PutMetricData and ssm:GetParameter, each by name."
   }
 
   # ssm:GetParameter, in the boundary and in IpAllowlistRead, on the IP allowlist parameter
@@ -152,22 +152,17 @@ run "the_task_role_is_bounded_and_ci_writes_it_only_under_the_boundary" {
     error_message = "ssm:GetParameter must be granted alone, on /uvd/allowlist/home alone, in the boundary and in IpAllowlistRead."
   }
 
-  # The task reads the IP allowlist from SSM: IpAllowlistRead grants no Secrets Manager action,
-  # and the boundary keeps one, on the allowlist's former secret alone, until the deploy that
-  # reads the parameter has rolled (main.tf says why).
+  # Nothing on the task role reads Secrets Manager: neither the boundary nor IpAllowlistRead
+  # names a Secrets Manager action, and KMS is not reachable through Secrets Manager.
   assert {
-    condition = alltrue([
-      for st in jsondecode(aws_iam_role_policy.ip_allowlist_read.policy).Statement :
-      alltrue([for action in flatten([st.Action]) : !startswith(action, "secretsmanager:")])
-      ]) && length([
-      for st in jsondecode(aws_iam_policy.ecs_task_boundary.policy).Statement : st
-      if anytrue([for action in flatten([st.Action]) : startswith(action, "secretsmanager:")])
-      ]) == 1 && alltrue([
-      for st in jsondecode(aws_iam_policy.ecs_task_boundary.policy).Statement :
-      flatten([st.Resource]) == ["arn:aws:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:uvd/allowlist/home-??????"]
-      if anytrue([for action in flatten([st.Action]) : startswith(action, "secretsmanager:")])
-    ])
-    error_message = "IpAllowlistRead may grant no Secrets Manager action; the boundary only GetSecretValue on uvd/allowlist/home, until the cut."
+    condition = alltrue(flatten([
+      for policy in [aws_iam_policy.ecs_task_boundary.policy, aws_iam_role_policy.ip_allowlist_read.policy] : [
+        for st in jsondecode(policy).Statement :
+        alltrue([for action in flatten([st.Action]) : !startswith(lower(action), "secretsmanager:")]) &&
+        !anytrue([for s in flatten([try(st.Condition.StringEquals["kms:ViaService"], [])]) : startswith(s, "secretsmanager.")])
+      ]
+    ]))
+    error_message = "The task role reads nothing from Secrets Manager: no secretsmanager action, and no kms:ViaService through it."
   }
 
   # PutMetricData, in the boundary and in the inline policy, only into Facilitator/Alarms: the
@@ -194,14 +189,14 @@ run "the_task_role_is_bounded_and_ci_writes_it_only_under_the_boundary" {
       !contains(flatten([b.Resource]), "*") || (
         alltrue([for action in flatten([b.Action]) : startswith(action, "kms:")]) &&
         toset(try(b.Condition.StringEquals["kms:ViaService"], [])) == toset([
-          "dynamodb.us-east-2.amazonaws.com", "s3.us-east-2.amazonaws.com", "secretsmanager.us-east-2.amazonaws.com",
+          "dynamodb.us-east-2.amazonaws.com", "s3.us-east-2.amazonaws.com",
         ])
         ) || (
         flatten([b.Action]) == ["cloudwatch:PutMetricData"] &&
         try(b.Condition.StringEquals["cloudwatch:namespace"], null) == "Facilitator/Alarms"
       )
     ])
-    error_message = "Only the boundary's KMS statement, through DynamoDB, S3 and Secrets Manager, and its PutMetricData statement, into Facilitator/Alarms, may name Resource \"*\"."
+    error_message = "Only the boundary's KMS statement, through DynamoDB and S3, and its PutMetricData statement, into Facilitator/Alarms, may name Resource \"*\"."
   }
 
   # CI's grant to write the role's inline policies holds only while the role carries this boundary.

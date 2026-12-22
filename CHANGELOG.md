@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.64.2] - unreleased
+
+### Bazaar and ERC-8004
+
+- `tunnl.gg` joins the tunnelling services of `config/erc8004_agent_uri_rules.json`, with a case
+  in the shared corpus: the Bazaar takes no new listing on it (`listing_host_tunnel`) and
+  `POST /register` no `agentUri` on it (`agent_uri_tunnel`). The catalog held 56 listings under
+  it, all from October 2026; they stay.
+
+### IP allowlist
+
+- The task role's permissions boundary loses the Secrets Manager statement it kept for the
+  allowlist's former secret while 2.64.1 rolled out, and `kms:ViaService` no longer names
+  Secrets Manager: nothing on the task role reads Secrets Manager. Applied by hand before the
+  deploy. `ecs_task_boundary.tftest.hcl` holds it.
+- The SSM stub of `ip_allowlist`'s tests answers only a `GetParameter` of the production
+  parameter with decryption, so a read without decryption, or of another name, fails the test.
+  `the_task_definition_names_the_parameter_under_env_parameter` ties the task definition's
+  variable to `ENV_PARAMETER`.
+
 ## [2.64.1] - 2026-12-21
 
 ### IP allowlist

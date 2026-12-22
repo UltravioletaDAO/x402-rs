@@ -72,7 +72,8 @@
     {"uri": "https://box.tail0a1b2.ts.net/agent.json", "violations": ["agent_uri_tunnel"]},
     {"uri": "https://fuzzy-pancake-8080.app.github.dev/agent.json", "violations": ["agent_uri_tunnel"]},
     {"uri": "https://q2w3e4r5t6y7u8i9o0p1a2s3d4.srv.us/agent.json", "violations": ["agent_uri_tunnel"]},
-    {"uri": "https://srv.us.example.com/agent.json", "violations": []}
+    {"uri": "https://srv.us.example.com/agent.json", "violations": []},
+    {"uri": "https://amber-maple-0a1b2c3d.tunnl.gg/agent.json", "violations": ["agent_uri_tunnel"]}
   ],
   "tooLong": {"prefix": "https://example.com/", "fill": "a", "totalBytes": 2049, "violations": ["agent_uri_too_long"]}
 }

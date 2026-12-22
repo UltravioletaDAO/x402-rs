@@ -884,15 +884,6 @@ resource "aws_iam_policy" "ecs_task_boundary" {
         Resource = local.ecs_task_bucket_arns
       },
       {
-        # The IP allowlist's former secret, until the deploy that reads the parameter below has
-        # rolled: the boundary is applied by hand before that deploy, and the tasks still
-        # running then read the secret. Goes with the Secrets Manager cut.
-        Sid      = "IpAllowlistSecret"
-        Effect   = "Allow"
-        Action   = ["secretsmanager:GetSecretValue"]
-        Resource = "arn:aws:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:uvd/allowlist/home-??????"
-      },
-      {
         # The IP allowlist parameter, by name. Its key is the AWS-managed aws/ssm, whose key
         # policy grants decryption through SSM to the account's principals itself: no KMS
         # grant here.
@@ -911,7 +902,6 @@ resource "aws_iam_policy" "ecs_task_boundary" {
             "kms:ViaService" = [
               "dynamodb.${var.aws_region}.amazonaws.com",
               "s3.${var.aws_region}.amazonaws.com",
-              "secretsmanager.${var.aws_region}.amazonaws.com",
             ]
           }
         }

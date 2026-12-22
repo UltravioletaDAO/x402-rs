@@ -94,7 +94,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// The broadest IPv4 prefix accepted.
 pub const MIN_PREFIX_V4: u8 = 24;
 
-/// The broadest IPv6 prefix accepted, the stack's rule for the shared secret.
+/// The broadest IPv6 prefix accepted, the stack's rule for the shared list.
 pub const MIN_PREFIX_V6: u8 = 48;
 
 /// The most entries kept. The list names a few addresses, not a network.
@@ -327,7 +327,7 @@ struct State {
     entries: Arc<[Prefix]>,
     last_read: LastRead,
     failed_reads: u32,
-    /// SHA-256 of the document the entries came from, so an unchanged secret
+    /// SHA-256 of the document the entries came from, so an unchanged parameter
     /// is not parsed, nor its refusals logged, on every refresh.
     fingerprint: Option<[u8; 32]>,
     /// That document was not a list.
@@ -336,7 +336,7 @@ struct State {
     read_at: Option<Instant>,
 }
 
-/// The addresses exempt from the per-IP policy, re-read from their secret.
+/// The addresses exempt from the per-IP policy, re-read from their parameter.
 ///
 /// `Debug` prints the parameter's name and a count, never an address.
 pub struct IpAllowlist {
@@ -643,6 +643,10 @@ mod tests {
 
     /// A one-request-per-connection HTTP stub that answers like SSM's JSON API: each
     /// connection gets the next `(status, body)`. Returns its address.
+    /// A local stand-in for SSM's JSON API: answers each connection with the next of `answers`,
+    /// but only a GetParameter of /uvd/allowlist/home with decryption. Any other request gets a
+    /// ValidationException, so a read without decryption, which would hand the task the
+    /// ciphertext, or of another name fails the test instead of passing.
     async fn ssm_stub(answers: Vec<(u16, &'static str)>) -> std::net::SocketAddr {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -675,6 +679,24 @@ mod tests {
                         break;
                     }
                 }
+                let text = String::from_utf8_lossy(&request).to_string();
+                let asked: serde_json::Value = text
+                    .split_once("\r\n\r\n")
+                    .and_then(|(_, b)| serde_json::from_str(b).ok())
+                    .unwrap_or_default();
+                let expected = text
+                    .to_ascii_lowercase()
+                    .contains("x-amz-target: amazonssm.getparameter\r\n")
+                    && asked["Name"] == "/uvd/allowlist/home"
+                    && asked["WithDecryption"] == true;
+                let (status, body) = if expected {
+                    (status, body)
+                } else {
+                    (
+                        400,
+                        r#"{"__type":"ValidationException","message":"stub: not the expected GetParameter"}"#,
+                    )
+                };
                 let head = format!(
                     "HTTP/1.1 {status} X\r\ncontent-type: application/x-amz-json-1.1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
@@ -724,6 +746,20 @@ mod tests {
         assert!(
             denied.as_ref().is_err_and(|e| e.contains("AccessDenied")),
             "{denied:?}"
+        );
+    }
+
+    /// The production task names the parameter under the variable the code reads: renaming
+    /// either side alone would leave the list unconfigured, and every client un-exempted, with no
+    /// error anywhere.
+    #[test]
+    fn the_task_definition_names_the_parameter_under_env_parameter() {
+        let main = include_str!("../terraform/environments/production/main.tf");
+        let line = format!("name  = \"{ENV_PARAMETER}\"");
+        assert!(main.contains(&line), "main.tf sets no {ENV_PARAMETER}");
+        assert!(
+            !main.contains("UVD_IP_ALLOWLIST_SECRET"),
+            "main.tf still sets the former variable"
         );
     }
 
@@ -947,7 +983,7 @@ mod tests {
         list.apply(Ok(Some("198.51.100.8".to_string())));
         assert!(list.contains(ip("198.51.100.8")));
         list.apply(Ok(Some(String::new())));
-        assert!(list.is_empty(), "an empty secret is an empty list");
+        assert!(list.is_empty(), "an empty parameter is an empty list");
     }
 
     /// A read that fails keeps the last list for a while, never for ever.

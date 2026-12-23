@@ -1669,6 +1669,8 @@ async fn path_feedback_get() {}
     description = r#"
 Submits on-chain reputation feedback for an AI agent via the ERC-8004 Reputation Registry (EVM) or Agent Registry with ATOM Engine CPI (Solana).
 
+**For the facilitator's own stack services only.** The registry records the facilitator's wallet as the author of feedback written here, so the route answers only a request carrying an `X-UVD-Stack-Key` the facilitator recognizes; any other request is a `403` (`feedback_stack_services_only`), refused before anything is sent. To rate as yourself, use `POST /feedback/evm/prepare` + `POST /feedback/evm/submit` or `POST /feedback/solana/prepare` + `POST /feedback/solana/submit`: you sign, and the registry records you as the author.
+
 **Supported networks:** 24 networks (EVM + Solana).
 
 **agentId format:** Numeric (42) for EVM, base58 Pubkey string for Solana. Both JSON numbers and strings are accepted.
@@ -1737,7 +1739,8 @@ at zero no matter how much feedback accumulates.
     request_body(content = Object, description = "ERC-8004 feedback request"),
     responses(
         (status = 200, description = "Feedback submission result", body = Object),
-        (status = 400, description = "Feedback submission failed", body = Object)
+        (status = 400, description = "Feedback submission failed", body = Object),
+        (status = 403, description = "Not a stack service: no X-UVD-Stack-Key the facilitator recognizes (feedback_stack_services_only). Use the prepare/submit pairs", body = Object)
     )
 )]
 async fn path_feedback_post() {}

@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.64.3] - 2026-12-23
+
+### ERC-8004
+
+- **`POST /feedback` answers the facilitator's own stack services only.** The
+  registry records the facilitator's wallet as the author of a rating written on
+  that route, so a request must carry an `X-UVD-Stack-Key` the facilitator
+  recognizes; any other is `403` with `errorCode` `feedback_stack_services_only`
+  and a hint to the prepare/submit pairs, where the rater signs and is the
+  author. The refusal comes first on the write routes: before the per-IP
+  budget, the daily write limit, the writer-lease forward and any RPC, so
+  nothing is sent.
+  - `/feedback/{evm,solana}/prepare` and `/submit`, `/feedback/response`,
+    `/register` and the admin routes are unchanged.
+  - Execution Market's server already sends its key with every facilitator
+    call, through the Python SDK (`UVD_STACK_KEY`).
+  - Documented in the OpenAPI description of the route, `/auth.md`,
+    `/skill.md` and `/llms-full.txt`.
+
 ## [2.64.2] - unreleased
 
 ### Bazaar and ERC-8004

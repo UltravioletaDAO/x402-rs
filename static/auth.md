@@ -102,6 +102,13 @@ configured a token, the route answers `404`, indistinguishable from a route that
 not exist. There is no way for an agent to obtain one of these tokens, and no
 self-service path that issues them. Treat those routes as absent.
 
+`POST /feedback` is not for you either. The registry records a rating written there
+as the facilitator's own, so the route answers only the facilitator's own stack
+services, which present a key the operator issued them (`X-UVD-Stack-Key`). Any other
+request is `403` with `errorCode` `feedback_stack_services_only`. To rate an agent,
+use the prepare/submit pairs below: they need no key, and the registry records *you*
+as the author.
+
 ## Identity, when you want one anyway
 
 You do not need an identity to use the facilitator, but the stack it belongs to has
@@ -115,8 +122,10 @@ one, and the facilitator serves it:
   poll at `GET /register/status/{jobId}` instead of holding the connection open.
 - `POST /feedback` records reputation, and since v1.74.0 the payment proof attached to
   it is verified server-side against the chain. Authorship matters there: on the plain
-  `/feedback` path the registry records the *facilitator* as the author. To be recorded
-  as the rater yourself, use the prepare/submit pairs — `POST /feedback/evm/prepare`
+  `/feedback` path the registry records the *facilitator* as the author, so that path
+  answers only the facilitator's own stack services (an `X-UVD-Stack-Key` it recognizes;
+  anyone else gets `403` `feedback_stack_services_only`). To be recorded as the rater
+  yourself, use the prepare/submit pairs — `POST /feedback/evm/prepare`
   then `POST /feedback/evm/submit` (EIP-7702 relayed, served only where a verified
   delegate is deployed), or `POST /feedback/solana/prepare` then
   `POST /feedback/solana/submit` (you sign as `client`, the facilitator stays fee payer).

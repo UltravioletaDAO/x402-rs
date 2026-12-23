@@ -940,6 +940,11 @@ impl RatePolicy {
         &self.stack
     }
 
+    /// The same identities, shared: for a layer that outlives this value.
+    pub fn stack_shared(&self) -> Arc<StackIdentities> {
+        Arc::clone(&self.stack)
+    }
+
     pub fn allowlist(&self) -> &Arc<IpAllowlist> {
         &self.allowlist
     }

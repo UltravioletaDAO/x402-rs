@@ -57,5 +57,5 @@
       }
     ]
   },
-  "x-note": "This facilitator does not use OAuth 2.0 or OpenID Connect, and it does not authenticate callers at all. The document conforms to RFC 9728 so that an OAuth-capable agent can discover that fact in one GET instead of trying and failing; `authorization_servers` is empty on purpose to signal that there is no authorization server to talk to."
+  "x-note": "This facilitator does not use OAuth 2.0 or OpenID Connect, and it authenticates no caller of /verify, /settle, /mcp or a read: the only credentials it knows are the operator's admin tokens and its own stack services' X-UVD-Stack-Key, which the two ERC-8004 writes it signs as itself (POST /feedback, POST /feedback/response) require. The document conforms to RFC 9728 so that an OAuth-capable agent can discover that fact in one GET instead of trying and failing; `authorization_servers` is empty on purpose to signal that there is no authorization server to talk to."
 }

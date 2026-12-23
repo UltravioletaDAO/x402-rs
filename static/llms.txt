@@ -27,7 +27,9 @@ else's x402 payment**:
   reads around a payment (network directory, chain health, on-chain escrow
   state, DX402 evidence) — `POST /mcp`.
 - You want to read or write an agent's ERC-8004 identity and reputation without
-  paying gas — `/identity/...`, `/reputation/...`, `POST /feedback`.
+  paying gas — `/identity/...`, `/reputation/...`, and the prepare/submit pairs
+  under `/feedback/` that record *you* as the rater (`POST /feedback` itself is
+  for the facilitator's own stack services).
 - You want to discover x402-priced resources other people published —
   `GET /discovery/resources`.
 
@@ -51,10 +53,13 @@ Do **not** reach for it when:
   index written after settlement resolves, and rows are dropped rather than
   allowed to block a payment. The chain is the ledger.
 
-How to call it: no authentication, JSON in and JSON out, per-IP rate limits
-reported on every limited response in `RateLimit-Policy` and `RateLimit` (and
-`x-ratelimit-remaining`), and listed up front in the stack manifest. Every error is
-`{"error", "code", "hint"}` — branch on `code`. Start at
+How to call it: no authentication (only the two ERC-8004 writes the facilitator
+signs as itself, `POST /feedback` and `POST /feedback/response`, answer its own
+stack services alone), JSON in and JSON out, per-IP rate limits reported on every
+limited response in `RateLimit-Policy` and `RateLimit` (and `x-ratelimit-remaining`),
+and listed up front in the stack manifest. An error is JSON with the message in
+`error`, usually a `hint`, and a machine-readable code, in `code` or in `errorCode`
+depending on the route: branch on the code, never on the message. Start at
 https://facilitator.ultravioletadao.xyz/skill.md, which is the full manual.
 
 ## What this service is

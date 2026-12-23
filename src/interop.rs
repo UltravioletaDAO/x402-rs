@@ -31,9 +31,14 @@
 //!   this service, so `UVD_FACILITATOR_URL` is the override the SDK directory
 //!   reads (R1.10, R8.1).
 //! - **`auth: ["none"]` on both doors** -- the facilitator authenticates no
-//!   caller: the payer's signature inside the payload is the only authority.
-//!   The admin routes' bearer tokens are for the operator, not a mode another
-//!   service can use, and those routes answer 404 without one.
+//!   third-party caller: the payer's signature inside the payload is the only
+//!   authority. The admin routes' bearer tokens are for the operator, not a
+//!   mode another service can use, and those routes answer 404 without one.
+//!   The stack's own services carry an `X-UVD-Stack-Key`, which skips the
+//!   per-IP budgets and is the only caller the two ERC-8004 writes the
+//!   facilitator signs as itself answer (`handlers::STACK_ONLY_WRITES`): a
+//!   credential the operator issues to those services, not a mode a third
+//!   party can use, so the doors still say `none`.
 //! - **`identity.service_signer: null`** -- it signs no request as itself
 //!   (R2.5). Its settlement wallets pay gas; they are not an ERC-8128 identity.
 //! - **`payments.charges: false`** -- no route answers 402 (R1.7). Its

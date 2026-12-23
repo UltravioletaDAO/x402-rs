@@ -1,5 +1,36 @@
 # Changelog
 
+## [2.64.4] - 2026-12-23
+
+### ERC-8004
+
+- **`POST /feedback/response` answers the facilitator's own stack services only,**
+  like `POST /feedback`: the registry records the sender of a response as its
+  `responder`, and on that route the sender is the facilitator. A request
+  without an `X-UVD-Stack-Key` the facilitator recognizes is `403`
+  `feedback_stack_services_only`, refused before anything is sent. To respond as
+  yourself, use `POST /feedback/response/evm/prepare` then `/submit` where a
+  FeedbackDelegate is deployed; elsewhere, Solana included, call the registry's
+  `appendResponse` from your own wallet.
+  - Both routes are one table, `STACK_ONLY_WRITES`, and each refusal carries its
+    route's own hint, which now also says what to do on a network without a
+    FeedbackDelegate.
+  - `GET /config` lists them as `stackIdentities.requiredBy`: without its key a
+    stack service is refused there, not only throttled.
+  - The refusal is logged the first time and then once every 100, as rejected
+    stack keys already are: it spends no per-IP token, so a line per refusal
+    would be a log anyone could fill.
+  - New tests pin what the gate does not let through: a refusal spends no
+    write budget, a task without the writer lease refuses before it forwards,
+    nothing opens the routes with no key configured, and every refusal carries
+    its hint.
+- The README, `/llms.txt`, `/auth.md`, `/skill.md`, the landing page, `/erc8004`,
+  the OpenAPI description, `/.well-known/oauth-protected-resource` and the
+  route's own `GET /feedback` document stop offering these two routes to
+  anyone, and point to the prepare/submit pairs. `/llms.txt` no longer says every
+  error carries `code`: depending on the route the code is in `code` or in
+  `errorCode`.
+
 ## [2.64.3] - 2026-12-23
 
 ### ERC-8004
@@ -14,12 +45,12 @@
   nothing is sent.
   - `/feedback/{evm,solana}/prepare` and `/submit`, `/feedback/response`,
     `/register` and the admin routes are unchanged.
-  - Execution Market's server already sends its key with every facilitator
-    call, through the Python SDK (`UVD_STACK_KEY`).
+  - Execution Market's server sends its key on its own `POST /feedback`
+    calls, through the Python SDK (`UVD_STACK_KEY`).
   - Documented in the OpenAPI description of the route, `/auth.md`,
     `/skill.md` and `/llms-full.txt`.
 
-## [2.64.2] - unreleased
+## [2.64.2] - 2026-12-22
 
 ### Bazaar and ERC-8004
 

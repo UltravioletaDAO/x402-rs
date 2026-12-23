@@ -69,6 +69,7 @@ feedback_request = {
 }
 """
 
+import os
 import requests
 import json
 import sys
@@ -114,16 +115,24 @@ def test_feedback_validation():
     print("TEST 2: POST /feedback - Validacion de errores")
     print("="*60)
 
+    # POST /feedback answers only the facilitator's own stack services. Without
+    # UVD_STACK_KEY every call here is a 403 feedback_stack_services_only; with
+    # it, the handler's own validation answers.
+    key = os.environ.get("UVD_STACK_KEY")
+    headers = {"X-UVD-Stack-Key": key} if key else {}
+
     # Test 2a: Request sin body
     print("\n2a. Request vacio:")
-    response = requests.post(f"{FACILITATOR_URL}/feedback", json={})
+    response = requests.post(f"{FACILITATOR_URL}/feedback", json={}, headers=headers)
     print(f"  Status: {response.status_code}")
-    if response.status_code == 400:
+    if not key and response.status_code == 403 and response.json().get("errorCode") == "feedback_stack_services_only":
+        print("  [OK] Sin UVD_STACK_KEY: 403 feedback_stack_services_only")
+    elif key and response.status_code == 400:
         print("  [OK] Rechazado correctamente (400 Bad Request)")
 
     # Test 2b: Network no soportada
     print("\n2b. Network no soportada (base-mainnet):")
-    response = requests.post(f"{FACILITATOR_URL}/feedback", json={
+    response = requests.post(f"{FACILITATOR_URL}/feedback", headers=headers, json={
         "x402_version": 1,
         "network": "base-mainnet",  # No soportada para ERC-8004
         "feedback": {

@@ -590,7 +590,8 @@ they are the part integrators get wrong.
 - `GET /reputation/{network}/{agentId}`
 - `POST /register` (spends gas; send `Prefer: respond-async` for a `202` + `jobId`,
   then poll `GET /register/status/{jobId}`)
-- `POST /feedback`, and the prepare/submit pairs that record *you* as the rater
+- the prepare/submit pairs that record *you* as the rater (`POST /feedback` itself
+  answers the facilitator's own stack services only: `403` `feedback_stack_services_only`)
 
 Two behaviours that surprise people: feedback without a `score` is recorded but never
 scored (`had_impact=false`, and it is not retroactive), and the Solana program forbids

@@ -34,7 +34,9 @@ else's x402 payment**:
   reads around a payment (network directory, chain health, on-chain escrow
   state, DX402 evidence) — `POST /mcp`.
 - You want to read or write an agent's ERC-8004 identity and reputation without
-  paying gas — `/identity/...`, `/reputation/...`, `POST /feedback`.
+  paying gas — `/identity/...`, `/reputation/...`, and the prepare/submit pairs
+  under `/feedback/` that record *you* as the rater (`POST /feedback` itself is
+  for the facilitator's own stack services).
 - You want to discover x402-priced resources other people published —
   `GET /discovery/resources`.
 
@@ -58,10 +60,13 @@ Do **not** reach for it when:
   index written after settlement resolves, and rows are dropped rather than
   allowed to block a payment. The chain is the ledger.
 
-How to call it: no authentication, JSON in and JSON out, per-IP rate limits
-reported on every limited response in `RateLimit-Policy` and `RateLimit` (and
-`x-ratelimit-remaining`), and listed up front in the stack manifest. Every error is
-`{"error", "code", "hint"}` — branch on `code`. Start at
+How to call it: no authentication (only the two ERC-8004 writes the facilitator
+signs as itself, `POST /feedback` and `POST /feedback/response`, answer its own
+stack services alone), JSON in and JSON out, per-IP rate limits reported on every
+limited response in `RateLimit-Policy` and `RateLimit` (and `x-ratelimit-remaining`),
+and listed up front in the stack manifest. An error is JSON with the message in
+`error`, usually a `hint`, and a machine-readable code, in `code` or in `errorCode`
+depending on the route: branch on the code, never on the message. Start at
 https://facilitator.ultravioletadao.xyz/skill.md, which is the full manual.
 
 ## What this service is
@@ -922,8 +927,9 @@ they are the part integrators get wrong.
 - `GET /reputation/{network}/{agentId}`
 - `POST /register` (spends gas; send `Prefer: respond-async` for a `202` + `jobId`,
   then poll `GET /register/status/{jobId}`)
-- the prepare/submit pairs that record *you* as the rater (`POST /feedback` itself
-  answers the facilitator's own stack services only: `403` `feedback_stack_services_only`)
+- the prepare/submit pairs that record *you* as the rater (`POST /feedback` and
+  `POST /feedback/response` themselves answer the facilitator's own stack services only:
+  `403` `feedback_stack_services_only`)
 
 Two behaviours that surprise people: feedback without a `score` is recorded but never
 scored (`had_impact=false`, and it is not retroactive), and the Solana program forbids
@@ -1401,7 +1407,8 @@ path.
 **The facilitator has no accounts, no API keys, no OAuth, and no registration.** There
 is no client_id to obtain, no token to refresh, and no identity to prove before
 calling it. `POST /verify` and `POST /settle` are open to anyone, and so is every read
-endpoint on this host.
+endpoint on this host. Only two writes the facilitator signs as itself answer its own
+stack services alone; they are below, with the routes that do the same for you.
 
 That is deliberate, and it follows from what the service is. A facilitator does not
 sell anything — it checks a signature that someone else's buyer produced and lands the
@@ -1490,12 +1497,15 @@ configured a token, the route answers `404`, indistinguishable from a route that
 not exist. There is no way for an agent to obtain one of these tokens, and no
 self-service path that issues them. Treat those routes as absent.
 
-`POST /feedback` is not for you either. The registry records a rating written there
-as the facilitator's own, so the route answers only the facilitator's own stack
-services, which present a key the operator issued them (`X-UVD-Stack-Key`). Any other
-request is `403` with `errorCode` `feedback_stack_services_only`. To rate an agent,
-use the prepare/submit pairs below: they need no key, and the registry records *you*
-as the author.
+`POST /feedback` and `POST /feedback/response` are not for you either. The registry
+records a rating or a response written there as the facilitator's own, so those routes
+answer only the facilitator's own stack services, which present a key the operator
+issued them (`X-UVD-Stack-Key`). Any other request is `403` with `errorCode`
+`feedback_stack_services_only`. To rate an agent, use the prepare/submit pairs below:
+they need no key, and the registry records *you* as the author. To respond to a rating,
+use `POST /feedback/response/evm/prepare` then `/submit`. Where no FeedbackDelegate is
+deployed (the `/erc8004` page lists where one is), and for a response on Solana, call
+the registry from your own wallet: `giveFeedback` or `appendResponse`.
 
 ## Identity, when you want one anyway
 

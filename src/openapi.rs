@@ -72,7 +72,7 @@ The facilitator supports [ERC-8004](https://eips.ethereum.org/EIPS/eip-8004) for
 ### Endpoints:
 - `POST /register` - Register a new agent on-chain (gasless; sync or async via `Prefer: respond-async`)
 - `GET /register/status/{job_id}` - Poll an async registration until `agentId` is ready
-- `POST /feedback` - Submit on-chain reputation feedback (EVM only)
+- `POST /feedback` - Reputation feedback the facilitator signs as itself, for its own stack services only (`X-UVD-Stack-Key`; anyone else gets `403 feedback_stack_services_only`). Raters use the prepare/submit pairs below
 - `POST /feedback/revoke` - Revoke previously submitted feedback (EVM only). **Admin only**: requires `Authorization: Bearer <ERC8004_ADMIN_TOKEN>` and returns 404 when no token is configured
 - `POST /erc8004/admin/retire-identity` - Retire an identity the facilitator holds by pointing its `agentURI` at the retirement document (EVM only). **Admin only**, same token and same 404
 - `GET /erc8004/retired` - The registration file a retired identity points at
@@ -80,7 +80,7 @@ The facilitator supports [ERC-8004](https://eips.ethereum.org/EIPS/eip-8004) for
 - `POST /feedback/evm/submit` - Relay a rater-authored rating as a type-4 transaction, paying the gas (EVM)
 - `POST /feedback/solana/prepare` - Build a feedback transaction for the RATER to sign (Solana)
 - `POST /feedback/solana/submit` - Co-sign and send a rater-signed feedback transaction (Solana)
-- `POST /feedback/response` - Append agent response to feedback (EVM only)
+- `POST /feedback/response` - A response the facilitator signs as itself, for its own stack services only (same key, same `403`). Responders use `POST /feedback/response/evm/prepare` + `/submit`
 - `GET /reputation/:network/:agentId` - Query agent reputation summary (EVM + Solana)
 - `GET /identity/:network/:agentId` - Get agent identity from registry (EVM + Solana)
 - `GET /identity/:network/:agentId/metadata/:key` - Read specific agent metadata (EVM + Solana)
@@ -1669,7 +1669,7 @@ async fn path_feedback_get() {}
     description = r#"
 Submits on-chain reputation feedback for an AI agent via the ERC-8004 Reputation Registry (EVM) or Agent Registry with ATOM Engine CPI (Solana).
 
-**For the facilitator's own stack services only.** The registry records the facilitator's wallet as the author of feedback written here, so the route answers only a request carrying an `X-UVD-Stack-Key` the facilitator recognizes; any other request is a `403` (`feedback_stack_services_only`), refused before anything is sent. To rate as yourself, use `POST /feedback/evm/prepare` + `POST /feedback/evm/submit` or `POST /feedback/solana/prepare` + `POST /feedback/solana/submit`: you sign, and the registry records you as the author.
+**For the facilitator's own stack services only.** The registry records the facilitator's wallet as the author of feedback written here, so the route answers only a request carrying an `X-UVD-Stack-Key` the facilitator recognizes; any other request is a `403` (`feedback_stack_services_only`), refused before anything is sent. To rate as yourself, use `POST /feedback/evm/prepare` + `POST /feedback/evm/submit` or `POST /feedback/solana/prepare` + `POST /feedback/solana/submit`: you sign, and the registry records you as the author. On an EVM network without a FeedbackDelegate, call the Reputation Registry's `giveFeedback` from your own wallet.
 
 **Supported networks:** 24 networks (EVM + Solana).
 
@@ -2098,11 +2098,17 @@ bounds` — so the probe does distinguish success from failure).
 Two consequences worth stating plainly rather than discovering later:
 
 - the **registry** applies no access control, so anyone can attach a response to anyone's feedback;
-- this **endpoint** is unauthenticated and the facilitator signs the transaction, so the
-  `ResponseAppended` event records the FACILITATOR as `responder`. Real authorship here would need
-  `appendResponse` added to the delegate's selector allowlist, which is a contract change.
+- the facilitator signs the transaction on this **endpoint**, so the `ResponseAppended` event
+  records the FACILITATOR as `responder`.
 
-Do not read a response as coming from the agent.
+**For the facilitator's own stack services only.** Because the facilitator is the responder, the
+route answers only a request carrying an `X-UVD-Stack-Key` the facilitator recognizes; any other
+request is a `403` (`feedback_stack_services_only`), refused before anything is sent. To respond as
+yourself, use `POST /feedback/response/evm/prepare` + `POST /feedback/response/evm/submit` on an EVM
+network with a FeedbackDelegate; anywhere else, Solana included, call the registry's
+`appendResponse` from your own wallet.
+
+Do not read a response written here as coming from the agent.
 
 **EVM request:**
 ```json
@@ -2134,7 +2140,8 @@ Do not read a response as coming from the agent.
     request_body(content = Object, description = "Append response request"),
     responses(
         (status = 200, description = "Response appended", body = Object),
-        (status = 400, description = "Failed to append response", body = Object)
+        (status = 400, description = "Failed to append response", body = Object),
+        (status = 403, description = "Not a stack service: no X-UVD-Stack-Key the facilitator recognizes (feedback_stack_services_only). Use the /feedback/response/evm prepare/submit pair", body = Object)
     )
 )]
 async fn path_feedback_response() {}
@@ -3661,7 +3668,8 @@ Rate limited per IP like the other cheap reads.",
                         { "name": "karmakadabra", "active": false, "credentials": 0 }
                     ],
                     "exemptFrom": ["every budget under rateLimits", "overload.perClient"],
-                    "notExemptFrom": ["overload (the global ceiling)", "overload.bodyDeadlineMs", "erc8004DailyWriteCap", "the RPC provider throttle"]
+                    "notExemptFrom": ["overload (the global ceiling)", "overload.bodyDeadlineMs", "erc8004DailyWriteCap", "the RPC provider throttle"],
+                    "requiredBy": ["POST /feedback", "POST /feedback/response"]
                 },
                 "ipAllowlist": {
                     "enabled": true, "entries": 1, "lastRead": "ok",

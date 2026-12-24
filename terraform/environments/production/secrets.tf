@@ -154,7 +154,8 @@ locals {
 # below), so that parameter is what a change has to reach. It holds the BARE
 # value ECS injects -- "<64 hex>", or "<new>,<old>" -- never the JSON document
 # scripts/stack_key.py writes: a parameter holding {"sha256": ...} is skipped
-# with a warning and the service silently becomes a third party (429s). Revoke
+# with a warning and the service silently becomes a third party (429s, and 403
+# on POST /feedback and POST /feedback/response). Revoke
 # by overwriting it with a value that is not a digest, such as `revoked`
 # (src/rate_policy.rs skips it with a warning; SSM refuses an empty value) --
 # never delete it: ECS refuses to start a task whose valueFrom names a parameter

@@ -13,7 +13,8 @@ path.
 **The facilitator has no accounts, no API keys, no OAuth, and no registration.** There
 is no client_id to obtain, no token to refresh, and no identity to prove before
 calling it. `POST /verify` and `POST /settle` are open to anyone, and so is every read
-endpoint on this host.
+endpoint on this host. Only two writes the facilitator signs as itself answer its own
+stack services alone; they are below, with the routes that do the same for you.
 
 That is deliberate, and it follows from what the service is. A facilitator does not
 sell anything — it checks a signature that someone else's buyer produced and lands the
@@ -102,12 +103,15 @@ configured a token, the route answers `404`, indistinguishable from a route that
 not exist. There is no way for an agent to obtain one of these tokens, and no
 self-service path that issues them. Treat those routes as absent.
 
-`POST /feedback` is not for you either. The registry records a rating written there
-as the facilitator's own, so the route answers only the facilitator's own stack
-services, which present a key the operator issued them (`X-UVD-Stack-Key`). Any other
-request is `403` with `errorCode` `feedback_stack_services_only`. To rate an agent,
-use the prepare/submit pairs below: they need no key, and the registry records *you*
-as the author.
+`POST /feedback` and `POST /feedback/response` are not for you either. The registry
+records a rating or a response written there as the facilitator's own, so those routes
+answer only the facilitator's own stack services, which present a key the operator
+issued them (`X-UVD-Stack-Key`). Any other request is `403` with `errorCode`
+`feedback_stack_services_only`. To rate an agent, use the prepare/submit pairs below:
+they need no key, and the registry records *you* as the author. To respond to a rating,
+use `POST /feedback/response/evm/prepare` then `/submit`. Where no FeedbackDelegate is
+deployed (the `/erc8004` page lists where one is), and for a response on Solana, call
+the registry from your own wallet: `giveFeedback` or `appendResponse`.
 
 ## Identity, when you want one anyway
 

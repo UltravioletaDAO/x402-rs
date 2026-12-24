@@ -55,7 +55,7 @@
 <section class="content-section" id="author"><h2 data-i18n="h.author">Publish feedback under your identity</h2>
 <div class="note bad">
 <p style="margin:0"><b data-i18n="author.warnTitle">On the plain path, the facilitator is the author of your rating.</b>
-<span data-i18n="author.warnText">A registry records <code>msg.sender</code> as the rater, and on <code>POST /feedback</code> that is us. Whatever name you put in the body, the chain says the facilitator said it. Reputation written that way is worth exactly as much as trusting the facilitator, which is not what any of this is for.</span></p>
+<span data-i18n="author.warnText">A registry records <code>msg.sender</code> as the rater, and on <code>POST /feedback</code> that is us. Whatever name you put in the body, the chain says the facilitator said it. Reputation written that way is worth exactly as much as trusting the facilitator, which is not what any of this is for. So that route answers only the facilitator's own stack services; everyone else rates through the pairs below.</span></p>
 </div><p data-i18n="author.p1">So there are two paths where the rater signs for themselves, and the facilitator only pays:</p><div class="scroll">
 <table>
 <thead><tr><th data-i18n="au.th.path">path</th><th data-i18n="au.th.how">how the rater stays the author</th><th data-i18n="au.th.where">where</th></tr></thead>
@@ -135,7 +135,7 @@
 <tr>
 <td><code>POST</code></td>
 <td><code>/feedback</code></td>
-<td data-i18n="endpoints.feedback">Submit on-chain reputation feedback (giveFeedback)</td>
+<td data-i18n="endpoints.feedback">Feedback the facilitator signs as itself (giveFeedback): its own stack services only. Rate as yourself with /feedback/evm or /feedback/solana, prepare then submit</td>
 <td data-i18n="money.gas">no, but we pay gas</td>
 </tr>
 <tr>
@@ -147,7 +147,7 @@
 <tr>
 <td><code>POST</code></td>
 <td><code>/feedback/response</code></td>
-<td data-i18n="endpoints.feedbackResponse">Append agent response to feedback</td>
+<td data-i18n="endpoints.feedbackResponse">A response the facilitator signs as itself (appendResponse): its own stack services only. Respond as yourself with /feedback/response/evm, prepare then submit</td>
 <td data-i18n="money.gas">no, but we pay gas</td>
 </tr>
 <tr>
@@ -219,8 +219,8 @@
 const I18N = {
   en: {
     "endpoints.erc8004Note": "24 networks: ethereum, base, polygon, arbitrum, optimism, celo, bsc, monad, avalanche, scroll, skale, arc, robinhood, solana + testnets. CREATE2 (EVM) + Agent Registry program (Solana).",
-    "endpoints.feedback": "Submit on-chain reputation feedback (giveFeedback)",
-    "endpoints.feedbackResponse": "Append agent response to feedback",
+    "endpoints.feedback": "Feedback the facilitator signs as itself (giveFeedback): its own stack services only. Rate as yourself with /feedback/evm or /feedback/solana, prepare then submit",
+    "endpoints.feedbackResponse": "A response the facilitator signs as itself (appendResponse): its own stack services only. Respond as yourself with /feedback/response/evm, prepare then submit",
     "endpoints.feedbackRevoke": "Revoke previously submitted feedback",
     "endpoints.feedbackSchema": "Feedback submission schema and supported networks",
     "endpoints.identity": "Get agent identity from Identity Registry",
@@ -263,7 +263,7 @@ const I18N = {
     "nets.p1": "Read from <code>GET /register</code> when this page loads, never typed here:",
     "h.author": "Publish feedback under your identity",
     "author.warnTitle": "On the plain path, the facilitator is the author of your rating.",
-    "author.warnText": "A registry records <code>msg.sender</code> as the rater, and on <code>POST /feedback</code> that is us. Whatever name you put in the body, the chain says the facilitator said it. Reputation written that way is worth exactly as much as trusting the facilitator, which is not what any of this is for.",
+    "author.warnText": "A registry records <code>msg.sender</code> as the rater, and on <code>POST /feedback</code> that is us. Whatever name you put in the body, the chain says the facilitator said it. Reputation written that way is worth exactly as much as trusting the facilitator, which is not what any of this is for. So that route answers only the facilitator's own stack services; everyone else rates through the pairs below.",
     "author.p1": "So there are two paths where the rater signs for themselves, and the facilitator only pays:",
     "au.th.path": "path",
     "au.th.how": "how the rater stays the author",
@@ -316,8 +316,8 @@ const I18N = {
   },
   es: {
     "endpoints.erc8004Note": "24 redes: ethereum, base, polygon, arbitrum, optimism, celo, bsc, monad, avalanche, scroll, skale, arc, robinhood, solana + testnets. CREATE2 (EVM) + programa Agent Registry (Solana).",
-    "endpoints.feedback": "Enviar feedback de reputacion on-chain (giveFeedback)",
-    "endpoints.feedbackResponse": "Agregar respuesta del agente al feedback",
+    "endpoints.feedback": "Feedback que firma el propio facilitador (giveFeedback): solo para los servicios del stack. Para calificar con tu firma, /feedback/evm o /feedback/solana, prepare y luego submit",
+    "endpoints.feedbackResponse": "Respuesta que firma el propio facilitador (appendResponse): solo para los servicios del stack. Para responder con tu firma, /feedback/response/evm, prepare y luego submit",
     "endpoints.feedbackRevoke": "Revocar feedback enviado previamente",
     "endpoints.feedbackSchema": "Esquema de envio de feedback y redes soportadas",
     "endpoints.identity": "Obtener identidad del agente del Identity Registry",
@@ -360,7 +360,7 @@ const I18N = {
     "nets.p1": "Leído de <code>GET /register</code> al cargar la página, nunca tipeado acá:",
     "h.author": "Publica reseñas con tu identidad",
     "author.warnTitle": "En el camino común, el autor de tu calificación es el facilitador.",
-    "author.warnText": "Un registro anota <code>msg.sender</code> como el calificador, y en <code>POST /feedback</code> ese somos nosotros. Pongas el nombre que pongas en el cuerpo, la cadena dice que lo dijo el facilitador. Una reputación escrita así vale exactamente lo mismo que confiar en el facilitador, que no es para lo que sirve nada de esto.",
+    "author.warnText": "Un registro anota <code>msg.sender</code> como el calificador, y en <code>POST /feedback</code> ese somos nosotros. Pongas el nombre que pongas en el cuerpo, la cadena dice que lo dijo el facilitador. Una reputación escrita así vale exactamente lo mismo que confiar en el facilitador, que no es para lo que sirve nada de esto. Por eso esa ruta solo atiende a los servicios del propio stack; cualquier otro califica con los pares de abajo.",
     "author.p1": "Por eso hay dos caminos donde el calificador firma por sí mismo y el facilitador solo paga:",
     "au.th.path": "camino",
     "au.th.how": "cómo el calificador sigue siendo el autor",

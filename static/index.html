@@ -2894,7 +2894,7 @@
                     <div class="endpoint">
                         <span class="method post">POST</span>
                         <span class="endpoint-path">/feedback</span>
-                        <span class="endpoint-desc" data-i18n="endpoints.feedback">Submit on-chain reputation feedback (giveFeedback)</span>
+                        <span class="endpoint-desc" data-i18n="endpoints.feedback">Feedback the facilitator signs as itself (giveFeedback): its own stack services only. Rate as yourself with /feedback/evm or /feedback/solana, prepare then submit</span>
                     </div>
                     <div class="endpoint">
                         <span class="method post">POST</span>
@@ -2904,7 +2904,7 @@
                     <div class="endpoint">
                         <span class="method post">POST</span>
                         <span class="endpoint-path">/feedback/response</span>
-                        <span class="endpoint-desc" data-i18n="endpoints.feedbackResponse">Append agent response to feedback</span>
+                        <span class="endpoint-desc" data-i18n="endpoints.feedbackResponse">A response the facilitator signs as itself (appendResponse): its own stack services only. Respond as yourself with /feedback/response/evm, prepare then submit</span>
                     </div>
                     <div class="endpoint">
                         <span class="method get">GET</span>
@@ -3222,9 +3222,9 @@
                 "endpoints.accepts": "Negotiate and enrich payment requirements (Faremeter middleware)",
                 "endpoints.group.erc8004": "ERC-8004 Reputation (Trustless Agents)",
                 "endpoints.feedbackSchema": "Feedback submission schema and supported networks",
-                "endpoints.feedback": "Submit on-chain reputation feedback (giveFeedback)",
+                "endpoints.feedback": "Feedback the facilitator signs as itself (giveFeedback): its own stack services only. Rate as yourself with /feedback/evm or /feedback/solana, prepare then submit",
                 "endpoints.feedbackRevoke": "Revoke previously submitted feedback",
-                "endpoints.feedbackResponse": "Append agent response to feedback",
+                "endpoints.feedbackResponse": "A response the facilitator signs as itself (appendResponse): its own stack services only. Respond as yourself with /feedback/response/evm, prepare then submit",
                 "endpoints.reputation": "Query reputation summary for an agent",
                 "endpoints.identity": "Get agent identity from Identity Registry",
                 "endpoints.erc8004Note": "24 networks: ethereum, base, polygon, arbitrum, optimism, celo, bsc, monad, avalanche, scroll, skale, arc, robinhood, solana + testnets. CREATE2 (EVM) + Agent Registry program (Solana).",
@@ -3402,9 +3402,9 @@
                 "endpoints.accepts": "Negociar y enriquecer requisitos de pago (middleware Faremeter)",
                 "endpoints.group.erc8004": "ERC-8004 Reputacion (Agentes Sin Confianza)",
                 "endpoints.feedbackSchema": "Esquema de envio de feedback y redes soportadas",
-                "endpoints.feedback": "Enviar feedback de reputacion on-chain (giveFeedback)",
+                "endpoints.feedback": "Feedback que firma el propio facilitador (giveFeedback): solo para los servicios del stack. Para calificar con tu firma, /feedback/evm o /feedback/solana, prepare y luego submit",
                 "endpoints.feedbackRevoke": "Revocar feedback enviado previamente",
-                "endpoints.feedbackResponse": "Agregar respuesta del agente al feedback",
+                "endpoints.feedbackResponse": "Respuesta que firma el propio facilitador (appendResponse): solo para los servicios del stack. Para responder con tu firma, /feedback/response/evm, prepare y luego submit",
                 "endpoints.reputation": "Consultar resumen de reputacion de un agente",
                 "endpoints.identity": "Obtener identidad del agente del Identity Registry",
                 "endpoints.erc8004Note": "24 redes: ethereum, base, polygon, arbitrum, optimism, celo, bsc, monad, avalanche, scroll, skale, arc, robinhood, solana + testnets. CREATE2 (EVM) + programa Agent Registry (Solana).",

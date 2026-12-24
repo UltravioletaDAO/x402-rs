@@ -28,7 +28,10 @@
 //! one bucket (73 of 141 ratings refused on 2026-09-25). An address cannot say
 //! who is calling -- KarmaKadabra's tasks leave from an ephemeral public IP --
 //! so the exemption is by credential: a caller that presents a recognized
-//! `X-UVD-Stack-Key` skips every per-IP budget, and nothing else.
+//! `X-UVD-Stack-Key` skips every per-IP budget. The same key is the only
+//! caller the two ERC-8004 writes the facilitator signs as itself answer
+//! (`handlers::STACK_ONLY_WRITES`: `POST /feedback`, `POST /feedback/response`,
+//! published as `requiredBy`); it opens nothing else.
 //!
 //! # Allowlisted addresses
 //!
@@ -608,7 +611,7 @@ const NOT_EXEMPT_FROM: [&str; 4] = [
 /// A rejected key is logged on the first rejection and then once every this
 /// many, never with the value: a caller looping on a bad key must not become a
 /// log line per request.
-const REJECTED_LOG_EVERY: u64 = 100;
+pub(crate) const REJECTED_LOG_EVERY: u64 = 100;
 
 /// `UVD_STACK_KEY_SHA256_<SERVICE>`: the name upper-cased, `-` as `_`.
 pub fn env_var_for(service: &str) -> String {
@@ -827,6 +830,11 @@ impl StackIdentities {
                 .collect::<Vec<_>>(),
             "exemptFrom": EXEMPT_FROM,
             "notExemptFrom": NOT_EXEMPT_FROM,
+            // Without its key a stack service is refused on these, not only throttled.
+            "requiredBy": crate::handlers::STACK_ONLY_WRITES
+                .iter()
+                .map(|(route, _)| format!("POST {route}"))
+                .collect::<Vec<_>>(),
             "configuration": format!(
                 "{ENV_STACK_SERVICES} (service names, default {}) and \
                  {ENV_STACK_KEY_SHA256_PREFIX}<SERVICE> (comma-separated SHA-256 hex digests \

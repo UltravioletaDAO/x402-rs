@@ -2239,19 +2239,46 @@ async fn require_erc8004_admin(
     next.run(request).await
 }
 
-/// The `errorCode` of a `POST /feedback` from a caller that is not one of the
-/// stack's services.
+/// The `errorCode` of a `POST /feedback` or `POST /feedback/response` from a
+/// caller that is not one of the stack's services.
 pub const FEEDBACK_STACK_ONLY: &str = "feedback_stack_services_only";
 
-/// `POST /feedback` writes a rating the registry records as the facilitator's
-/// own (its wallet is the author), so it answers only the stack's services, by
-/// their `X-UVD-Stack-Key` ([`crate::rate_policy::StackIdentities::authenticate`]).
-/// Anyone else rates with `/feedback/evm/prepare` or `/feedback/solana/prepare`
-/// and the matching `/submit`, where the rater signs and is the author.
+/// The ERC-8004 writes the registry records as the facilitator's own, with the
+/// hint each refusal carries: where a caller outside the stack signs instead.
+/// A rating on `POST /feedback` is authored by the facilitator's wallet, and so
+/// is a response on `POST /feedback/response` (the registry's `responder`).
+pub(crate) const STACK_ONLY_WRITES: &[(&str, &str)] = &[
+    (
+        "/feedback",
+        "Rate as yourself: POST /feedback/evm/prepare then /feedback/evm/submit, or \
+         /feedback/solana/prepare then /feedback/solana/submit. You sign, and the registry \
+         records you as the author. On an EVM network without a FeedbackDelegate (the \
+         /erc8004 page lists where one is deployed), call the Reputation Registry's \
+         giveFeedback from your own wallet.",
+    ),
+    (
+        "/feedback/response",
+        "Respond as yourself: POST /feedback/response/evm/prepare then \
+         /feedback/response/evm/submit, on an EVM network with a FeedbackDelegate (the \
+         /erc8004 page lists them). You sign, and the registry records you as the \
+         responder. Anywhere else, Solana included, call the registry's appendResponse \
+         from your own wallet.",
+    ),
+];
+
+/// Refusals so far: the log names the first, then one in every
+/// [`crate::rate_policy::REJECTED_LOG_EVERY`]. A refusal spends no per-IP
+/// token, so a line per refusal would be a log anyone can fill.
+static STACK_ONLY_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The writes in [`STACK_ONLY_WRITES`] answer only the stack's services, by their
+/// `X-UVD-Stack-Key` ([`crate::rate_policy::StackIdentities::authenticate`]):
+/// anyone else gets `403` [`FEEDBACK_STACK_ONLY`] and the route's hint. With no
+/// stack key configured, nobody passes.
 ///
 /// Outermost on the write routes, so a refused call reaches nothing behind it:
-/// no daily slot, no forward to the writer-lease holder, no RPC, no transaction.
-/// Every other write route passes through untouched.
+/// no per-IP token, no daily slot, no forward to the writer-lease holder, no RPC,
+/// no transaction. Every other write route passes through untouched.
 async fn require_stack_key_for_feedback(
     axum::extract::State(stack): axum::extract::State<
         std::sync::Arc<crate::rate_policy::StackIdentities>,
@@ -2259,19 +2286,33 @@ async fn require_stack_key_for_feedback(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let gated = request.method() == axum::http::Method::POST && request.uri().path() == "/feedback";
-    if gated && stack.authenticate(request.headers()).is_none() {
-        info!("refused POST /feedback from a caller with no stack key it recognizes");
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "success": false,
-                "error": "POST /feedback is for the facilitator's own stack services",
-                "errorCode": FEEDBACK_STACK_ONLY,
-                "hint": "Rate as yourself: POST /feedback/evm/prepare then /feedback/evm/submit, or /feedback/solana/prepare then /feedback/solana/submit. You sign, and the registry records you as the author."
-            })),
-        )
-            .into_response();
+    let gated = if request.method() == axum::http::Method::POST {
+        let path = request.uri().path();
+        STACK_ONLY_WRITES.iter().find(|(route, _)| *route == path)
+    } else {
+        None
+    };
+    if let Some((route, hint)) = gated {
+        if stack.authenticate(request.headers()).is_none() {
+            let refused = STACK_ONLY_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if refused == 1 || refused.is_multiple_of(crate::rate_policy::REJECTED_LOG_EVERY) {
+                info!(
+                    refused,
+                    route,
+                    "refused a stack-only ERC-8004 write from a caller with no stack key it recognizes"
+                );
+            }
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "success": false,
+                    "error": format!("POST {route} is for the facilitator's own stack services"),
+                    "errorCode": FEEDBACK_STACK_ONLY,
+                    "hint": hint
+                })),
+            )
+                .into_response();
+        }
     }
     next.run(request).await
 }
@@ -2307,8 +2348,8 @@ fn erc8004_write_governed<S>(
 where
     S: Clone + Send + Sync + 'static,
 {
-    // The `POST /feedback` gate wraps the governor: a refused call spends no
-    // token of the shared bucket either.
+    // The stack-only gate wraps the governor: a refused call spends no token
+    // of the shared bucket either.
     policy
         .govern(routes, crate::rate_policy::ERC8004_WRITES.limit())
         .layer(axum::middleware::from_fn_with_state(
@@ -7075,9 +7116,9 @@ pub async fn get_feedback_info() -> impl IntoResponse {
         },
         "endpoints": {
             "POST /register": "Register a new ERC-8004 agent (with optional recipient for delegation)",
-            "POST /feedback": "Submit new feedback",
+            "POST /feedback": "Feedback the facilitator signs as itself, so it answers only the facilitator's own stack services (a stack key it recognizes; anyone else gets 403 feedback_stack_services_only). Rate as yourself with POST /feedback/evm/prepare + /feedback/evm/submit or POST /feedback/solana/prepare + /feedback/solana/submit",
             "POST /feedback/revoke": "Revoke previously submitted feedback (ADMIN ONLY: requires Authorization: Bearer <ERC8004_ADMIN_TOKEN>; 404 when no token is configured)",
-            "POST /feedback/response": "Append a response to feedback. NOT agent-only, despite what this line used to claim: verified on-chain 2026-08-18, the registry accepts appendResponse from ANY address. This endpoint is unauthenticated and the facilitator signs, so the on-chain `responder` recorded is the FACILITATOR, not the agent.",
+            "POST /feedback/response": "Append a response to feedback. The registry accepts appendResponse from any address (verified on-chain 2026-08-18) and records the sender as `responder`; on this route the sender is the FACILITATOR, so it answers only the facilitator's own stack services (a stack key it recognizes; anyone else gets 403 feedback_stack_services_only). Respond as yourself with POST /feedback/response/evm/prepare + /feedback/response/evm/submit, where a FeedbackDelegate is deployed",
             "GET /reputation/:network/:agentId": "Get reputation summary for an agent",
             "GET /identity/:network/:agentId": "Get agent identity from Identity Registry",
             "GET /identity/:network/:agentId/metadata/:key": "Read specific agent metadata",
@@ -12256,7 +12297,7 @@ pub async fn get_register_info() -> impl IntoResponse {
                 "GET /identity/:network/:agentId": "Read agent identity",
                 "GET /identity/:network/:agentId/metadata/:key": "Read agent metadata",
                 "GET /identity/:network/total-supply": "Get total registered agents",
-                "POST /feedback": "Submit reputation feedback"
+                "POST /feedback": "Reputation feedback the facilitator signs as itself, for its own stack services (raters: /feedback/evm or /feedback/solana, prepare then submit)"
             }
         }
     }))
@@ -22330,6 +22371,307 @@ mod erc8004_admin_gate_tests {
         assert!(!body.contains(FEEDBACK_STACK_ONLY), "{body}");
     }
 
+    /// The stack-only writes (`STACK_ONLY_WRITES`) on the router production
+    /// mounts: what reaches them, what does not open them, and what a refusal
+    /// does not spend.
+    mod stack_only_writes {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const KEY: &str = "uvdsk_ExecutionMarketFeedbackKeyForThisTestOnly000";
+        const OTHER: &str = "uvdsk_SomebodyElsesKeyWellFormedButNotConfigured00";
+        const RATING: &str = r#"{"x402Version":1,"network":"base","feedback":{"agentId":42,"value":87,"valueDecimals":0,"tag1":"a","tag2":"b","endpoint":"","feedbackUri":""}}"#;
+        const RESPONSE: &str = r#"{"x402Version":1,"network":"base","agentId":42,"clientAddress":"0x1111111111111111111111111111111111111111","feedbackIndex":1,"responseUri":"ipfs://response"}"#;
+
+        fn routes() -> [(&'static str, &'static str); 2] {
+            [("/feedback", RATING), ("/feedback/response", RESPONSE)]
+        }
+
+        fn policy() -> crate::rate_policy::RatePolicy {
+            crate::rate_policy::RatePolicy::for_tests(&[("execution-market", KEY)])
+        }
+
+        /// The router production mounts, over a facilitator with no provider.
+        fn real(policy: &crate::rate_policy::RatePolicy) -> Router {
+            erc8004_write_routes_governed::<NoChain>(policy).with_state(NoChain(Arc::new(
+                crate::payment_operator::test_rpc::Providers(std::collections::HashMap::new()),
+            )))
+        }
+
+        async fn fire(
+            router: &Router,
+            method: &str,
+            uri: &str,
+            ip: &str,
+            keys: &[&str],
+            body: &str,
+        ) -> (StatusCode, String) {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("x-forwarded-for", ip)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            for key in keys {
+                request.headers_mut().append(
+                    crate::rate_policy::STACK_KEY_HEADER,
+                    axum::http::HeaderValue::from_str(key).unwrap(),
+                );
+            }
+            let response = router.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).to_string())
+        }
+
+        /// No spelling of either path reaches its handler without a key: the
+        /// ones the router serves are refused, the others are not routes.
+        #[tokio::test]
+        async fn no_spelling_of_the_path_gets_past_the_gate() {
+            let router = real(&policy());
+            for (route, body) in routes() {
+                let spellings = [
+                    route.to_string(),
+                    format!("{route}?x=1"),
+                    format!("{route}?"),
+                    format!("http://facilitator.example{route}"),
+                    format!("{route}/"),
+                    format!("/{route}"),
+                    format!("{route}%2F"),
+                    format!("{route}%20"),
+                    format!("/.{route}"),
+                    format!("/x/..{route}"),
+                    route.to_uppercase(),
+                    format!("{route};x=1"),
+                    format!("{route}//"),
+                    format!("{route}/."),
+                    route.replacen("/feedback", "/%66eedback", 1),
+                    route.replacen("/feedback", "/feedbac%6B", 1),
+                ];
+                for uri in &spellings {
+                    let (status, text) =
+                        fire(&router, "POST", uri, "203.0.113.10", &[], body).await;
+                    assert!(
+                        status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND,
+                        "{uri} reached something else: {status} {text}"
+                    );
+                }
+                for method in ["GET", "PUT", "PATCH", "DELETE"] {
+                    let (status, _) = fire(&router, method, route, "203.0.113.11", &[], body).await;
+                    assert_ne!(status, StatusCode::OK, "{method} {route}");
+                    assert_ne!(
+                        status,
+                        StatusCode::FORBIDDEN,
+                        "{method} {route} is not a write"
+                    );
+                }
+            }
+        }
+
+        /// With the key the request reaches the real handler, which answers its
+        /// own way (no provider here), never the gate's refusal.
+        #[tokio::test]
+        async fn the_key_reaches_the_real_handler() {
+            let router = real(&policy());
+            for (route, body) in routes() {
+                for network in ["base", "solana"] {
+                    let body = body.replace("\"base\"", &format!("\"{network}\""));
+                    let (status, text) =
+                        fire(&router, "POST", route, "203.0.113.12", &[KEY], &body).await;
+                    assert_ne!(status, StatusCode::FORBIDDEN, "{route} {network}: {text}");
+                    assert!(
+                        !text.contains(FEEDBACK_STACK_ONLY),
+                        "{route} {network}: {text}"
+                    );
+                }
+            }
+        }
+
+        /// Every other write of the real router answers a caller with no key.
+        #[tokio::test]
+        async fn the_signed_pairs_stay_open_on_the_real_router() {
+            let router = real(&policy());
+            for (n, path) in [
+                "/feedback/evm/prepare",
+                "/feedback/evm/submit",
+                "/feedback/solana/prepare",
+                "/feedback/solana/submit",
+                "/feedback/response/evm/prepare",
+                "/feedback/response/evm/submit",
+                "/register",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ip = format!("203.0.113.{}", 20 + n);
+                let (status, text) = fire(&router, "POST", path, &ip, &[], RATING).await;
+                assert_ne!(status, StatusCode::FORBIDDEN, "{path} {text}");
+                assert_ne!(status, StatusCode::NOT_FOUND, "{path} {text}");
+                assert!(!text.contains(FEEDBACK_STACK_ONLY), "{path} {text}");
+            }
+        }
+
+        /// One configured key on one line opens the writes, and nothing else
+        /// does: not a variant of it, not its digest, not an allowlisted
+        /// address, and nothing at all when no key is configured.
+        #[tokio::test]
+        async fn nothing_but_a_configured_key_opens_them() {
+            let router = real(&policy());
+            let spaced = format!("{KEY} {KEY}");
+            let comma = format!("{KEY},{KEY}");
+            let bearer = format!("Bearer {KEY}");
+            let upper = KEY.to_uppercase();
+            let digest = {
+                use sha2::Digest;
+                hex::encode(sha2::Sha256::digest(KEY.as_bytes()))
+            };
+            let cases: Vec<(&str, Vec<&str>)> = vec![
+                ("no header", vec![]),
+                ("empty", vec![""]),
+                ("another well-formed key", vec![OTHER]),
+                ("the key twice, two lines", vec![KEY, KEY]),
+                ("the key, then another", vec![KEY, OTHER]),
+                ("another, then the key", vec![OTHER, KEY]),
+                ("two keys on one line", vec![spaced.as_str()]),
+                ("two keys with a comma", vec![comma.as_str()]),
+                ("a Bearer prefix", vec![bearer.as_str()]),
+                ("upper case", vec![upper.as_str()]),
+                ("its digest", vec![digest.as_str()]),
+                ("truncated", vec![&KEY[..KEY.len() - 1]]),
+            ];
+            let listed = real(&policy().with_allowlist("198.51.100.93"));
+            let nobody = real(&crate::rate_policy::RatePolicy::none());
+            for (route, body) in routes() {
+                for (name, keys) in &cases {
+                    let (status, _) =
+                        fire(&router, "POST", route, "203.0.113.30", keys, body).await;
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{route}: {name}");
+                }
+                let (status, _) = fire(&listed, "POST", route, "198.51.100.93", &[], body).await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{route}: an allowlisted address"
+                );
+                for keys in [vec![], vec![KEY]] {
+                    let (status, text) =
+                        fire(&nobody, "POST", route, "203.0.113.31", &keys, body).await;
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{route}: no key configured");
+                    assert!(text.contains(FEEDBACK_STACK_ONLY), "{route}: {text}");
+                }
+            }
+        }
+
+        /// A refusal spends nothing of the caller's per-IP write budget: after
+        /// more refusals than the burst, the next write it may make still goes.
+        #[tokio::test]
+        async fn a_refusal_spends_no_write_budget() {
+            let router = real(&policy());
+            let burst = crate::rate_policy::ERC8004_WRITES.limit().burst() as usize;
+            for n in 0..burst + 10 {
+                let (route, body) = routes()[n % 2];
+                let (status, _) = fire(&router, "POST", route, "203.0.113.40", &[], body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "refusal {n} on {route}");
+            }
+            let (status, _) = fire(&router, "POST", "/register", "203.0.113.40", &[], "{}").await;
+            assert_ne!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS,
+                "the refusals spent the budget"
+            );
+        }
+
+        /// `main.rs` merges this router with the one serving `GET /feedback` on
+        /// the same path: the gate survives the merge, in both orders, and
+        /// does not close the GET.
+        #[tokio::test]
+        async fn the_gate_survives_the_merge_with_the_get_route() {
+            let info: Router = Router::new().route("/feedback", get(get_feedback_info));
+            for (name, router) in [
+                ("get.merge(post)", info.clone().merge(real(&policy()))),
+                ("post.merge(get)", real(&policy()).merge(info.clone())),
+            ] {
+                let (closed, _) =
+                    fire(&router, "POST", "/feedback", "203.0.113.60", &[], RATING).await;
+                let (open, _) =
+                    fire(&router, "POST", "/feedback", "203.0.113.60", &[KEY], RATING).await;
+                let (read, _) = fire(&router, "GET", "/feedback", "203.0.113.60", &[], "").await;
+                assert_eq!(closed, StatusCode::FORBIDDEN, "{name}");
+                assert_ne!(open, StatusCode::FORBIDDEN, "{name}");
+                assert_eq!(read, StatusCode::OK, "{name}");
+            }
+        }
+
+        /// A task without the writer lease refuses by itself, before the hop:
+        /// a refused call never reaches the holder. A call with the key
+        /// crosses, and the holder's own gate lets it through.
+        #[tokio::test]
+        async fn a_task_without_the_lease_refuses_before_it_forwards() {
+            let _flag = crate::handlers::writer_lease_gate_tests::WRITER_FLAG
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let hits = Arc::new(AtomicUsize::new(0));
+            let served = Arc::new(AtomicUsize::new(0));
+            let mut holder_routes = Router::new();
+            for (route, _) in routes() {
+                let served = Arc::clone(&served);
+                holder_routes = holder_routes.route(
+                    route,
+                    post(move || {
+                        let served = Arc::clone(&served);
+                        async move {
+                            served.fetch_add(1, Ordering::SeqCst);
+                            "written by the holder"
+                        }
+                    }),
+                );
+            }
+            let holder_policy = policy();
+            let count_hits = Arc::clone(&hits);
+            let holder = erc8004_write_governed(&holder_policy, holder_routes).layer(
+                axum::middleware::from_fn(
+                    move |request: axum::extract::Request, next: axum::middleware::Next| {
+                        let hits = Arc::clone(&count_hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            next.run(request).await
+                        }
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, holder).await.unwrap() });
+
+            let other = real(&policy());
+            crate::writer_lease::set_writer_for_test(false);
+            crate::writer_lease::set_holder_endpoint_for_test(Some(&url));
+            let mut seen = Vec::new();
+            for (route, body) in routes() {
+                let without = fire(&other, "POST", route, "203.0.113.50", &[], body).await;
+                let hits_without = hits.load(Ordering::SeqCst);
+                let with = fire(&other, "POST", route, "203.0.113.50", &[KEY], body).await;
+                seen.push((route, without, hits_without, with));
+            }
+            crate::writer_lease::set_holder_endpoint_for_test(None);
+            crate::writer_lease::set_writer_for_test(true);
+            for (n, (route, without, hits_without, with)) in seen.into_iter().enumerate() {
+                assert_eq!(without.0, StatusCode::FORBIDDEN, "{route}");
+                assert_eq!(
+                    hits_without, n,
+                    "{route}: a refused call crossed to the holder"
+                );
+                assert_eq!(with.0, StatusCode::OK, "{route}: {}", with.1);
+                assert_eq!(with.1, "written by the holder", "{route}");
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+            assert_eq!(served.load(Ordering::SeqCst), 2);
+        }
+    }
+
     /// `POST /erc8004/admin/retire-identity` sits behind the same gate, in the
     /// router production mounts: absent without a token, 401 with a wrong
     /// one, and its body is not read before either answer.
@@ -26922,9 +27264,13 @@ mod erc8004_write_rate_tests {
             "a bazar route joined the ERC-8004 write budget: {paths:?}"
         );
 
-        // `POST /feedback` answers the stack's services only, and they skip
-        // the per-IP budget: it draws on no bucket (`post_feedback_answers_only_the_stack_services`).
-        let paths: Vec<String> = paths.into_iter().filter(|p| p != "/feedback").collect();
+        // The stack-only writes answer the stack's services only, and they skip
+        // the per-IP budget: they draw on no bucket
+        // (`the_stack_only_writes_answer_only_the_stack_services`).
+        let paths: Vec<String> = paths
+            .into_iter()
+            .filter(|p| !STACK_ONLY_WRITES.iter().any(|(route, _)| route == p))
+            .collect();
         let router = governed_writes(&paths);
         for n in 0..budget.burst() as usize {
             let path = &paths[n % paths.len()];
@@ -26952,25 +27298,27 @@ mod erc8004_write_rate_tests {
         assert_eq!(other.status(), StatusCode::OK);
     }
 
-    /// `POST /feedback` answers only a key the stack configures: none, an
-    /// unknown one and a malformed one are a 403 that reaches nothing behind
-    /// the gate, the stack's key passes, and every other write route is
-    /// untouched by it.
+    /// The stack-only writes answer only a key the stack configures: none, an
+    /// unknown one and a malformed one are a 403 with the route's own hint that
+    /// reaches nothing behind the gate, the stack's key passes, and every other
+    /// write route is untouched by it.
     #[tokio::test]
-    async fn post_feedback_answers_only_the_stack_services() {
+    async fn the_stack_only_writes_answer_only_the_stack_services() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        let gated: Vec<&str> = STACK_ONLY_WRITES.iter().map(|(route, _)| *route).collect();
+        assert_eq!(gated, ["/feedback", "/feedback/response"]);
         let reached = Arc::new(AtomicUsize::new(0));
         let paths = write_paths();
         let mut router = Router::new();
         for path in &paths {
             let counter = Arc::clone(&reached);
-            let feedback = path == "/feedback";
+            let counted = gated.contains(&path.as_str());
             router = router.route(
                 path,
                 post(move || {
                     let counter = Arc::clone(&counter);
                     async move {
-                        if feedback {
+                        if counted {
                             counter.fetch_add(1, Ordering::SeqCst);
                         }
                         "written"
@@ -26979,31 +27327,63 @@ mod erc8004_write_rate_tests {
             );
         }
         let router = erc8004_write_governed(&stack_policy(), router);
-        for key in [
-            None,
-            Some("uvdsk_SomebodyElsesKeyWellFormedButNotConfigured00"),
-            Some("not-a-stack-key"),
-        ] {
-            let refused = post_as(&router, "/feedback", "203.0.113.60", key, "{}").await;
-            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{key:?}");
-            let body = axum::body::to_bytes(refused.into_body(), 64 * 1024)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["errorCode"], FEEDBACK_STACK_ONLY, "{key:?}");
+        // Where each refusal sends the caller: the pair it signs itself.
+        let pairs = [
+            ("/feedback", "/feedback/evm/prepare", "giveFeedback"),
+            (
+                "/feedback/response",
+                "/feedback/response/evm/prepare",
+                "appendResponse",
+            ),
+        ];
+        for (route, pair, own_wallet) in pairs {
+            for key in [
+                None,
+                Some("uvdsk_SomebodyElsesKeyWellFormedButNotConfigured00"),
+                Some("not-a-stack-key"),
+            ] {
+                let refused = post_as(&router, route, "203.0.113.60", key, "{}").await;
+                assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{route} {key:?}");
+                let body = axum::body::to_bytes(refused.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["errorCode"], FEEDBACK_STACK_ONLY, "{route} {key:?}");
+                assert_eq!(body["success"], false);
+                let error = body["error"].as_str().unwrap();
+                assert!(error.contains(route), "{route}: {error}");
+                let hint = body["hint"].as_str().unwrap_or_default();
+                assert!(hint.contains(pair), "{route} hint names no pair: {hint}");
+                assert!(hint.contains(own_wallet), "{route} hint: {hint}");
+                assert!(hint.contains("/erc8004"), "{route} hint: {hint}");
+            }
         }
         assert_eq!(
             reached.load(Ordering::SeqCst),
             0,
             "a refused call reached the handler"
         );
-        let served = post_as(&router, "/feedback", "203.0.113.60", Some(STACK_KEY), "{}").await;
-        assert_eq!(served.status(), StatusCode::OK);
-        assert_eq!(reached.load(Ordering::SeqCst), 1);
-        for path in paths.iter().filter(|p| *p != "/feedback") {
+        for route in &gated {
+            let served = post_as(&router, route, "203.0.113.60", Some(STACK_KEY), "{}").await;
+            assert_eq!(served.status(), StatusCode::OK, "{route}");
+        }
+        assert_eq!(reached.load(Ordering::SeqCst), gated.len());
+        for path in paths.iter().filter(|p| !gated.contains(&p.as_str())) {
             let other = post_as(&router, path, "203.0.113.61", None, "{}").await;
             assert_eq!(other.status(), StatusCode::OK, "{path} was gated too");
         }
+    }
+
+    /// `GET /config` names the writes only the stack key opens, read from the
+    /// gate's own table, so a service that sees its key missing there knows
+    /// it is refused on them, not only throttled.
+    #[test]
+    fn config_names_the_writes_only_the_stack_key_opens() {
+        let summary = stack_policy().stack().summary();
+        assert_eq!(
+            summary["requiredBy"],
+            json!(["POST /feedback", "POST /feedback/response"])
+        );
     }
 
     /// A stack key the tests below configure; well-formed, and nothing else.
@@ -27056,8 +27436,9 @@ mod erc8004_write_rate_tests {
             );
             assert_eq!(response.headers()["x-ratelimit-exempt"], "execution-market");
         }
-        // A third party spends the bucket on the writes it may make; `POST
-        // /feedback` is not one of them (`post_feedback_answers_only_the_stack_services`).
+        // A third party spends the bucket on the writes it may make; the
+        // stack-only writes are not among them
+        // (`the_stack_only_writes_answer_only_the_stack_services`).
         for n in 0..burst {
             let response = post_as(&router, "/register", "203.0.113.91", None, "{}").await;
             assert_eq!(response.status(), StatusCode::OK, "third-party write {n}");

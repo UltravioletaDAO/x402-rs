@@ -244,7 +244,7 @@ curl http://localhost:8080/
 | `/verify` | POST | Verify payment authorization |
 | `/settle` | POST | Submit payment on-chain (also the `escrow` / `commerce` schemes) |
 | `/blacklist` | GET | OFAC sanctioned addresses |
-| `/feedback` | GET/POST | ERC-8004 reputation (query/submit) |
+| `/feedback` | GET/POST | ERC-8004 reputation: GET the schema; POST is for the facilitator's own stack services (raters use `/feedback/{evm,solana}/prepare` + `/submit`) |
 | `/identity/:network/:agentId` | GET | Agent identity lookup |
 | `/reputation/:network/:agentId` | GET | Agent reputation summary |
 | `/discovery/resources` | GET | Browse the curated Bazaar (filter by `q`, `network`, `tier`, `health`, …) |
@@ -546,23 +546,23 @@ All EVM mainnet contracts use CREATE2 deterministic deployment (same addresses o
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/feedback` | GET | List ERC-8004 supported networks |
-| `/feedback` | POST | Submit on-chain reputation feedback |
+| `/feedback` | POST | Feedback the facilitator signs as itself: its own stack services only (`X-UVD-Stack-Key`); anyone else gets `403 feedback_stack_services_only` |
+| `/feedback/evm/prepare` + `/feedback/evm/submit` | POST | Rate as yourself on EVM (EIP-7702 relay, where a `FeedbackDelegate` is deployed) |
+| `/feedback/solana/prepare` + `/feedback/solana/submit` | POST | Rate as yourself on Solana |
+| `/feedback/response` | POST | A response the facilitator signs as itself: stack services only, same `403` |
+| `/feedback/response/evm/prepare` + `/feedback/response/evm/submit` | POST | Respond as yourself on EVM |
 | `/identity/:network/:agentId` | GET | Query agent identity |
 | `/reputation/:network/:agentId` | GET | Query reputation summary |
 
-### Example: Submit Feedback
+### Rating an agent as yourself
 
-```bash
-curl -X POST https://facilitator.ultravioletadao.xyz/feedback \
-  -H "Content-Type: application/json" \
-  -d '{
-    "network": "base-mainnet",
-    "agentId": "0x...",
-    "rating": 5,
-    "tags": ["uptime", "quality"],
-    "proofOfPayment": "0x..."
-  }'
-```
+The registry records the sender of a rating as its author, so `POST /feedback`, which the
+facilitator sends, answers only the facilitator's own stack services. To rate as yourself,
+build the rating with `POST /feedback/evm/prepare` (or `/feedback/solana/prepare`), sign what
+it returns with your own wallet, and send it to the matching `/submit`: the facilitator pays
+the gas and the registry records you. The request bodies are in the interactive docs at
+[`/docs`](https://facilitator.ultravioletadao.xyz/docs). On an EVM network without a
+`FeedbackDelegate`, call the Reputation Registry's `giveFeedback` from your own wallet.
 
 ---
 
